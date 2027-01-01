@@ -19,5 +19,12 @@ class RL_FSBI_Deactivator {
 		if ( $timestamp ) {
 			wp_unschedule_event( $timestamp, 'rl_fsbi_scheduled_sync' );
 		}
+
+		// A detection run in the background must not keep ticking once the
+		// plugin is off: drop its events, its checkpoint and any stop request.
+		wp_clear_scheduled_hook( 'rl_fsbi_detection_cron' );
+		delete_option( 'rl_fsbi_detection_state' );
+		delete_option( 'rl_fsbi_detection_progress' );
+		delete_option( 'rl_fsbi_detection_cancel' );
 	}
 }

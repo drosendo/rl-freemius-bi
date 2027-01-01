@@ -88,6 +88,16 @@ class RL_FSBI_Detection {
 	const OFFSET_CAP = 20000;
 
 	/**
+	 * WP-Cron action that advances a background run by one step.
+	 */
+	const CRON_HOOK = 'rl_fsbi_detection_cron';
+
+	/**
+	 * Set while an administrator asked a run to stop.
+	 */
+	const OPTION_CANCEL = 'rl_fsbi_detection_cancel';
+
+	/**
 	 * Settings manager.
 	 *
 	 * @var RL_FSBI_Settings_Manager
@@ -212,6 +222,13 @@ class RL_FSBI_Detection {
 			return $state;
 		}
 
+		if ( $this->is_cancel_requested() ) {
+			$state['stage']   = 'cancelled';
+			$state['updated'] = time();
+
+			return $state;
+		}
+
 		$api = $this->make_api();
 
 		if ( ! $api ) {
@@ -281,6 +298,14 @@ class RL_FSBI_Detection {
 
 			$remaining--;
 
+			// Stop between pages: the checkpoint already holds everything read so far.
+			if ( $this->is_cancel_requested() ) {
+				$state['stage']   = 'cancelled';
+				$state['updated'] = time();
+
+				return $state;
+			}
+
 			if ( (int) $state['offset'] > self::OFFSET_CAP ) {
 				$this->log( 'payment pull capped', array( 'plugin_id' => $plugin_id, 'offset' => (int) $state['offset'] ) );
 				$state['plugin_index'] = $index + 1;
@@ -306,6 +331,9 @@ class RL_FSBI_Detection {
 	/**
 	 * Store the completed summary and drop the checkpoint.
 	 *
+	 * A cancelled or aborted state carries no summary, so nothing is written:
+	 * whatever the previous summary said stays exactly as it was.
+	 *
 	 * @param array $state Completed state.
 	 * @return array Summary.
 	 */
@@ -318,8 +346,98 @@ class RL_FSBI_Detection {
 		}
 
 		$this->clear_state();
+		$this->unschedule();
+		$this->clear_cancel();
 
 		return $summary;
+	}
+
+	/**
+	 * Arrange the next background step.
+	 *
+	 * The run is driven by WP-Cron single events rather than by the browser, so
+	 * closing the page does not stop it: each tick schedules the following one.
+	 * A tick is skipped if a sooner one is already on the calendar, so a
+	 * double-click cannot stack events.
+	 *
+	 * @param int $delay Seconds from now.
+	 * @return void
+	 */
+	public function schedule_next( $delay = 0 ) {
+		$delay = max( 0, (int) $delay );
+		$next  = wp_next_scheduled( self::CRON_HOOK );
+
+		if ( ! $next || $next > time() + $delay ) {
+			wp_schedule_single_event( time() + $delay, self::CRON_HOOK );
+		}
+
+		if ( ! wp_doing_cron() ) {
+			spawn_cron();
+		}
+	}
+
+	/**
+	 * Put a background tick on the calendar when none is pending.
+	 *
+	 * A tick that dies mid-step (host kill, timeout) never schedules its own
+	 * successor. Without this the checkpoint would sit still until someone
+	 * pressed Resume; the notice and the progress poll call it instead, so a
+	 * run continues on its own as soon as the site sees another request.
+	 *
+	 * @return bool True when a tick was scheduled by this call.
+	 */
+	public function ensure_scheduled() {
+		if ( wp_next_scheduled( self::CRON_HOOK ) ) {
+			return false;
+		}
+
+		if ( $this->is_cancel_requested() ) {
+			return false;
+		}
+
+		wp_schedule_single_event( time(), self::CRON_HOOK );
+
+		if ( ! wp_doing_cron() ) {
+			spawn_cron();
+		}
+
+		return true;
+	}
+
+	/**
+	 * Remove every pending background tick.
+	 *
+	 * @return void
+	 */
+	public function unschedule() {
+		wp_clear_scheduled_hook( self::CRON_HOOK );
+	}
+
+	/**
+	 * Ask the run to stop; a step in flight checks this between pages.
+	 *
+	 * @return void
+	 */
+	public function request_cancel() {
+		update_option( self::OPTION_CANCEL, time(), false );
+	}
+
+	/**
+	 * Whether a stop was requested and not yet handled.
+	 *
+	 * @return bool
+	 */
+	public function is_cancel_requested() {
+		return false !== get_option( self::OPTION_CANCEL, false );
+	}
+
+	/**
+	 * Forget the stop request once it has been acted on.
+	 *
+	 * @return void
+	 */
+	public function clear_cancel() {
+		delete_option( self::OPTION_CANCEL );
 	}
 
 	/**
@@ -413,16 +531,21 @@ class RL_FSBI_Detection {
 	 */
 	public function describe( array $state ) {
 		$updated = (int) ( $state['updated'] ?? 0 );
+		$stage   = (string) $state['stage'];
 
 		return array(
-			'stage'     => (string) $state['stage'],
+			'stage'     => $stage,
 			'plugin_id' => (int) ( $state['progress']['plugin_id'] ?? 0 ),
 			'fetched'   => (int) ( $state['progress']['fetched'] ?? 0 ),
 			'started'   => (int) ( $state['started'] ?? 0 ),
 			'updated'   => $updated,
+			'age'       => max( 0, time() - $updated ),
+			'elapsed'   => max( 0, time() - (int) ( $state['started'] ?? 0 ) ),
 			'stale'     => ( time() - $updated ) > self::STALE_SECONDS,
 			'busy'      => $this->is_busy( $state ),
-			'done'      => 'complete' === (string) $state['stage'],
+			'cancelled' => 'cancelled' === $stage,
+			'done'      => 'complete' === $stage,
+			'scheduled' => (bool) wp_next_scheduled( self::CRON_HOOK ),
 		);
 	}
 

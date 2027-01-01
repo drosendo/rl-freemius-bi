@@ -4180,11 +4180,12 @@ class RL_FSBI_Admin
 				return;
 			}
 
-			echo '<div class="notice notice-info rl-fsbi-detection-notice"><p><strong>' . esc_html__('Setup not detected yet', 'rl-freemius-bi') . '</strong> ';
-			echo '<span class="description">' . esc_html__('The commission model, currencies, plans and WordPress.org slug can be read from your own Freemius data. Nothing is applied until you accept the result.', 'rl-freemius-bi') . '</span></p>';
+			echo '<div class="notice notice-info rl-fsbi-detection-notice" data-detection-notice><p><strong data-detection-title>' . esc_html__('Setup not detected yet', 'rl-freemius-bi') . '</strong> ';
+			echo '<span class="description" data-detection-description>' . esc_html__('The commission model, currencies, plans and WordPress.org slug can be read from your own Freemius data. Nothing is applied until you accept the result.', 'rl-freemius-bi') . '</span></p>';
 			echo '<p><a href="' . esc_url($redetect_url) . '" class="button button-primary rl-fsbi-detection-run" data-detection-run="1">' . esc_html__('Run detection', 'rl-freemius-bi') . '</a> ';
+			echo '<button type="button" class="button rl-fsbi-detection-stop" data-detection-stop="1" hidden>' . esc_html__('Stop detection', 'rl-freemius-bi') . '</button> ';
 			echo '<a href="' . esc_url($edit_url) . '" class="button">' . esc_html__('Set it manually', 'rl-freemius-bi') . '</a></p>';
-			echo '<p class="rl-fsbi-detection-status" data-detection-status hidden><span class="spinner is-active" style="float:none;margin:0 8px 0 0"></span><span data-detection-text></span></p></div>';
+			echo '<p class="rl-fsbi-detection-status" data-detection-status role="status" aria-live="polite" hidden><span class="spinner is-active" data-detection-spinner style="float:none;margin:0 8px 0 0" aria-hidden="true"></span><span data-detection-text></span></p></div>';
 
 			return;
 		}
@@ -4212,9 +4213,9 @@ class RL_FSBI_Admin
 		// used to look identical to a confident detection.
 		$inconclusive = '' === (string) ($summary['model'] ?? '') || 'unknown' === $summary['model'];
 		$class = $inconclusive ? 'notice notice-warning' : 'notice notice-info';
-		echo '<div class="' . esc_attr($class) . ' rl-fsbi-detection-notice"><p><strong>'
+		echo '<div class="' . esc_attr($class) . ' rl-fsbi-detection-notice" data-detection-notice><p><strong data-detection-title>'
 			. esc_html($inconclusive ? __('Detection could not settle the setup', 'rl-freemius-bi') : __('Setup detected', 'rl-freemius-bi')) . '</strong>';
-		echo ' <span class="description">' . esc_html(sprintf(/* translators: %s: date */ __('Read on %s from your Freemius account and the WordPress.org API.', 'rl-freemius-bi'), (string) ($summary['ran_at'] ?? ''))) . '</span></p>';
+		echo ' <span class="description" data-detection-description>' . esc_html(sprintf(/* translators: %s: date */ __('Read on %s from your Freemius account and the WordPress.org API.', 'rl-freemius-bi'), (string) ($summary['ran_at'] ?? ''))) . '</span></p>';
 
 		echo '<table class="widefat striped" style="max-width:760px;margin:0 0 8px"><tbody>';
 		foreach ($rows as $label => $value) {
@@ -4253,20 +4254,24 @@ class RL_FSBI_Admin
 			echo '<span class="dashicons dashicons-yes-alt" aria-hidden="true" style="color:#22c89b"></span> ' . esc_html__('Detected values accepted. Manual values always win.', 'rl-freemius-bi') . ' ';
 		}
 		echo '<a class="' . ($inconclusive ? 'button button-primary' : 'button') . '" href="' . esc_url($edit_url) . '">' . esc_html__('Edit manually', 'rl-freemius-bi') . '</a> ';
-		echo '<a class="button rl-fsbi-detection-run" href="' . esc_url($redetect_url) . '" data-detection-run="1">' . esc_html__('Re-detect', 'rl-freemius-bi') . '</a>';
+		echo '<a class="button rl-fsbi-detection-run" href="' . esc_url($redetect_url) . '" data-detection-run="1">' . esc_html__('Re-detect', 'rl-freemius-bi') . '</a> ';
+		echo '<button type="button" class="button rl-fsbi-detection-stop" data-detection-stop="1" hidden>' . esc_html__('Stop detection', 'rl-freemius-bi') . '</button>';
 		echo '</p>';
 		// Scoped to the notice, not nested in the button paragraph: a <p> inside a
 		// <p> closes the first one, which left the status line outside the notice.
-		echo '<p class="rl-fsbi-detection-status" data-detection-status hidden><span class="spinner is-active" style="float:none;margin:0 8px 0 0"></span><span data-detection-text></span></p>';
+		echo '<p class="rl-fsbi-detection-status" data-detection-status role="status" aria-live="polite" hidden><span class="spinner is-active" data-detection-spinner style="float:none;margin:0 8px 0 0" aria-hidden="true"></span><span data-detection-text></span></p>';
 		echo '</div>';
 	}
 
 	/**
 	 * Notice for a detection run that is still in progress (or was interrupted).
 	 *
-	 * Printed when the page loads while a run has a checkpoint: the run resumes
-	 * from the last page read, so the notice says it is running rather than
-	 * asking to start it again.
+	 * Printed when the page loads while a run has a checkpoint. The run lives on
+	 * WP-Cron ticks, so the notice says it is running in the background rather
+	 * than asking for a click; the script turns it into a live readout and the
+	 * Stop button is right there. When nothing has moved for the stale window
+	 * the notice says so and offers Resume, which is only ever needed on a host
+	 * where cron ticks cannot start on their own.
 	 *
 	 * @param RL_FSBI_Detection $detection    Detection service.
 	 * @param array             $state        Checkpoint of the run.
@@ -4276,25 +4281,38 @@ class RL_FSBI_Admin
 	private function render_detection_progress_notice(RL_FSBI_Detection $detection, array $state, $redetect_url)
 	{
 		$progress = $detection->describe($state);
-		$stale = ! empty($progress['stale']);
+
+		// This page view is itself a cron-spawning request, so a checkpoint that
+		// looks old is almost always a run a queued tick is about to advance.
+		// Put a tick back if none is queued, and only call the run interrupted
+		// when nothing is queued and no step is in flight.
+		if (! empty($progress['stale']) && ! $progress['busy'] && ! $progress['scheduled']) {
+			$detection->ensure_scheduled();
+			$progress['scheduled'] = (bool) wp_next_scheduled(RL_FSBI_Detection::CRON_HOOK);
+		}
+
+		$stale = ! empty($progress['stale']) && ! $progress['busy'] && ! $progress['scheduled'];
 
 		$class = $stale ? 'notice notice-warning' : 'notice notice-info';
 		$title = $stale
 			? __('Detection was interrupted', 'rl-freemius-bi')
-			: __('Detection in progress', 'rl-freemius-bi');
+			: __('Detection is running in the background', 'rl-freemius-bi');
 		$description = $stale
-			? __('The run stopped before it finished. Resuming continues from the last page it read — nothing is pulled twice.', 'rl-freemius-bi')
-			: __('The run continues from where it stopped: reloading this page or closing the tab does not start it over.', 'rl-freemius-bi');
+			? __('Nothing was lost: resuming continues from the last page it read. It also restarts on its own as soon as WordPress runs cron.', 'rl-freemius-bi')
+			: __('You can close this page: the run keeps going and picks up where it stopped. Come back any time to see the result.', 'rl-freemius-bi');
 
-		echo '<div class="' . esc_attr($class) . ' rl-fsbi-detection-notice"><p><strong>' . esc_html($title) . '</strong> ';
-		echo '<span class="description">' . esc_html($description) . '</span></p>';
+		echo '<div class="' . esc_attr($class) . ' rl-fsbi-detection-notice" data-detection-notice><p>';
+		echo '<strong data-detection-title>' . esc_html($title) . '</strong> ';
+		echo '<span class="description" data-detection-description>' . esc_html($description) . '</span></p>';
 
-		echo '<p><a href="' . esc_url($redetect_url) . '" class="button button-primary rl-fsbi-detection-run" data-detection-run="1" data-detection-resume="1"'
-			. ($stale ? '' : ' aria-disabled="true"') . '>'
-			. esc_html($stale ? __('Resume detection', 'rl-freemius-bi') : __('Detecting…', 'rl-freemius-bi')) . '</a></p>';
-		echo '<p class="rl-fsbi-detection-status" data-detection-status' . ($stale ? ' hidden' : '') . '>'
-			. '<span class="spinner is-active" style="float:none;margin:0 8px 0 0"></span>'
-			. '<span data-detection-text>' . esc_html($stale ? '' : $detection->describe_progress($progress)) . '</span></p>';
+		echo '<p><a href="' . esc_url($redetect_url) . '" class="button button-primary rl-fsbi-detection-run" data-detection-run="1"' . ($stale ? '' : ' hidden') . '>'
+			. esc_html__('Resume detection', 'rl-freemius-bi') . '</a> ';
+		echo '<button type="button" class="button rl-fsbi-detection-stop" data-detection-stop="1">' . esc_html__('Stop detection', 'rl-freemius-bi') . '</button>';
+		echo '</p>';
+
+		echo '<p class="rl-fsbi-detection-status" data-detection-status role="status" aria-live="polite">'
+			. '<span class="spinner is-active" data-detection-spinner style="float:none;margin:0 8px 0 0" aria-hidden="true"' . ($stale ? ' hidden' : '') . '></span>'
+			. '<span data-detection-text>' . esc_html($detection->describe_progress($progress)) . '</span></p>';
 		echo '</div>';
 	}
 
@@ -4347,6 +4365,11 @@ class RL_FSBI_Admin
 	/**
 	 * Progress of a detection run, for the notice's live readout.
 	 *
+	 * Read-only for the run itself: it reports the checkpoint, and only puts a
+	 * tick back on the calendar when the run has a checkpoint but no tick (a
+	 * step that died before rescheduling), so a run continues on its own
+	 * instead of waiting for a click.
+	 *
 	 * @return void
 	 */
 	public function handle_detection_progress_ajax()
@@ -4361,23 +4384,154 @@ class RL_FSBI_Admin
 		$state = $detection->load_state();
 
 		if (! $state) {
-			wp_send_json_success(array('stage' => '', 'plugin_id' => 0, 'fetched' => 0, 'elapsed' => 0, 'running' => false));
+			wp_send_json_success(array(
+				'running'   => false,
+				'done'      => false,
+				'cancelled' => false,
+				'stage'     => '',
+				'plugin_id' => 0,
+				'fetched'   => 0,
+				'elapsed'   => 0,
+				'age'       => 0,
+				'stale'     => false,
+				'busy'      => false,
+				'scheduled' => (bool) wp_next_scheduled(RL_FSBI_Detection::CRON_HOOK),
+			));
+		}
+
+		// A stop was asked for and no step is running to notice it: drop the run
+		// here so the notice returns to its previous state right away.
+		if ($detection->is_cancel_requested() && ! $detection->is_busy($state)) {
+			$detection->finish_state($state);
+
+			wp_send_json_success(array(
+				'running'   => false,
+				'done'      => false,
+				'cancelled' => true,
+				'stage'     => '',
+				'plugin_id' => 0,
+				'fetched'   => 0,
+				'elapsed'   => 0,
+				'age'       => 0,
+				'stale'     => false,
+				'busy'      => false,
+				'scheduled' => false,
+			));
+		}
+
+		if ('complete' !== $state['stage'] && ! $detection->is_busy($state)) {
+			$detection->ensure_scheduled();
 		}
 
 		$progress = $detection->describe($state);
-		$progress['elapsed'] = max(0, time() - (int) $progress['started']);
-		$progress['running'] = true;
+		$progress['running'] = 'complete' !== $state['stage'] && 'cancelled' !== $state['stage'];
 
 		wp_send_json_success($progress);
 	}
 
 	/**
-	 * Advance a detection run by one bounded step.
+	 * Start or resume a detection run and hand it to the background runner.
 	 *
-	 * The run is checkpointed after every page of payments, so a refresh or a
-	 * closed tab resumes from the last page read instead of pulling the whole
-	 * history again, and a page load while a step is still in flight reports it
-	 * as running rather than offering to start it over.
+	 * The request only prepares the checkpoint and puts the first tick on the
+	 * calendar: the browser gets an answer immediately and then watches
+	 * `rl_fsbi_detection_progress` while the cron ticks do the work. That is
+	 * what lets the run continue after the page is closed.
+	 *
+	 * @return void
+	 */
+	public function handle_detection_start_ajax()
+	{
+		check_ajax_referer('rl_fsbi_nonce', 'nonce');
+
+		if (! current_user_can('manage_options')) {
+			wp_send_json_error(esc_html__('Unauthorized', 'rl-freemius-bi'));
+		}
+
+		$detection = new RL_FSBI_Detection($this->settings);
+		$plugin_ids = $this->get_selected_plugin_ids();
+		$state = $detection->load_state();
+
+		// A checkpoint only fits the scope it was built for: changing the tracked
+		// products mid-run would mix two different account shapes.
+		if ($state && array_values(array_map('intval', (array) $state['plugin_ids'])) !== $plugin_ids) {
+			$detection->unschedule();
+			$detection->clear_state();
+			$state = null;
+		}
+
+		if (! $state || 'complete' === $state['stage']) {
+			$state = $detection->start($plugin_ids, true);
+		}
+
+		if ('complete' === $state['stage']) {
+			// Nothing to read (no scope, no credentials): the reason is the warning.
+			$detection->finish_state($state);
+
+			wp_send_json_success(array(
+				'running'  => false,
+				'done'     => true,
+				'progress' => $detection->describe($state),
+			));
+		}
+
+		// A fresh start clears any stop request left by a previous run.
+		$detection->clear_cancel();
+		$detection->schedule_next(0);
+
+		wp_send_json_success(array(
+			'running'  => true,
+			'done'     => false,
+			'progress' => $detection->describe($state),
+		));
+	}
+
+	/**
+	 * Stop a detection run.
+	 *
+	 * Sets the stop flag a step in flight checks between pages. When nothing is
+	 * stepping right now the run is dropped immediately, so the notice returns
+	 * to its previous state without waiting for a tick.
+	 *
+	 * @return void
+	 */
+	public function handle_detection_cancel_ajax()
+	{
+		check_ajax_referer('rl_fsbi_nonce', 'nonce');
+
+		if (! current_user_can('manage_options')) {
+			wp_send_json_error(esc_html__('Unauthorized', 'rl-freemius-bi'));
+		}
+
+		$detection = new RL_FSBI_Detection($this->settings);
+		$state = $detection->load_state();
+
+		if (! $state) {
+			$detection->unschedule();
+			$detection->clear_cancel();
+
+			wp_send_json_success(array('stopped' => true));
+		}
+
+		if (! $detection->is_busy($state)) {
+			$detection->finish_state($state);
+
+			wp_send_json_success(array('stopped' => true));
+		}
+
+		// A step is running: let it notice the flag at its next page boundary.
+		$detection->request_cancel();
+
+		wp_send_json_success(array('stopped' => false));
+	}
+
+	/**
+	 * Advance a detection run by one bounded step from the browser.
+	 *
+	 * The background runner is the normal driver. This endpoint is the
+	 * fallback for a host where WP-Cron ticks cannot start on their own (a
+	 * disabled cron, a blocked loopback): the notice's JavaScript calls it in a
+	 * loop when the run has not moved. Both paths share the same checkpoint and
+	 * claim, so they can never step the same run at once.
 	 *
 	 * @return void
 	 */
@@ -4396,6 +4550,7 @@ class RL_FSBI_Admin
 		// A checkpoint only fits the scope it was built for: changing the tracked
 		// products mid-run would mix two different account shapes.
 		if ($state && array_values(array_map('intval', (array) $state['plugin_ids'])) !== $plugin_ids) {
+			$detection->unschedule();
 			$detection->clear_state();
 			$state = null;
 		}
@@ -4429,13 +4584,14 @@ class RL_FSBI_Admin
 		$state = $detection->step($state);
 		$state = $detection->release($state);
 
-		if ('complete' === $state['stage']) {
+		if ('complete' === $state['stage'] || 'cancelled' === $state['stage']) {
 			$detection->finish_state($state);
 
 			wp_send_json_success(array(
-				'done'     => true,
-				'busy'     => false,
-				'progress' => $detection->describe($state),
+				'done'      => 'complete' === $state['stage'],
+				'cancelled' => 'cancelled' === $state['stage'],
+				'busy'      => false,
+				'progress'  => $detection->describe($state),
 			));
 		}
 

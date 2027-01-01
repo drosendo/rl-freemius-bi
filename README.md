@@ -1,6 +1,6 @@
 # RL Freemius Business Intelligence
 
-**Version:** 1.6.7  
+**Version:** 1.6.8  
 **Author:** Rosendo Labs  
 **License:** GPL-2.0+  
 **Text Domain:** rl-freemius-bi
@@ -748,6 +748,14 @@ add_action( 'rl_fsbi_scheduled_sync', function() {
 });
 ```
 
+**`rl_fsbi_detection_cron`**
+The single event that advances a background setup-detection run by one bounded step (a few payment pages, or the final summary) and schedules the next tick. Scheduled by the notice's **Run detection** / **Re-detect** button and removed when the run completes, is stopped, or the plugin is deactivated.
+
+```php
+// Run one step now, e.g. from WP-CLI or a system cron that polls detection progress.
+do_action( 'rl_fsbi_detection_cron' );
+```
+
 ### Filters
 
 More to be added in future versions.
@@ -1049,6 +1057,19 @@ Four figures were still being computed twice. All four now come from `summarise_
 
 **Upgrade routine.** A version bump now persists the commission model and rate that detection found: an account called legacy gets its marginal rate (7%) and a fixed fee of 0 without anyone clicking Accept, so the site stops reading "revenue share not set". The bump also changes the payload cache key, so month rows are rebuilt on the first load after the update rather than waiting for the next sync.
 
+### 1.6.8
+
+**The run no longer depends on the open page.** Until now the browser walked the checkpoint step by step. Close the tab, or lose the request, and the run stopped where it was; the notice came back as *Detection was interrupted — Resume detection*, and the administrator had to keep a tab open for half a minute to see it through.
+
+- **WP-Cron drives the steps.** `Run detection` / `Re-detect` / `Resume` now call `rl_fsbi_detection_start`, which writes the checkpoint and puts one single event on the calendar (`rl_fsbi_detection_cron`). Each tick claims the run, pulls at most three pages of 100 payments or five seconds, writes the checkpoint and schedules the next tick. The run finishes with the page closed, the browser asleep, or the laptop shut.
+- **The notice is a live readout, not a button.** While a checkpoint exists it shows *Detection is running in the background* — the exact line (*Reading payments for product 2228 — 566 so far (0:11)*), a spinner, and *"last update Ns ago"* when the checkpoint has not moved for a while. The page polls `rl_fsbi_detection_progress` every 2 s (a read-only request), and reloads into `Setup detected` the moment the run finishes. The notice is a `role="status" aria-live="polite"` region, so the progress is announced rather than only drawn.
+- **Stop detection.** A real `<button>` next to the status. It sets a stop flag the step in flight checks between pages; when nothing is stepping, the run is dropped at once. Either way the checkpoint, the queued ticks and the flag are cleared, and the previous summary is left exactly as it was — a stopped run never writes a half-made result.
+- **Self-healing.** A tick that dies before scheduling its successor would leave the checkpoint still. Both the notice and the progress poll put a tick back on the calendar when none is queued, so the run continues on its own as soon as the site sees another request. *Detection was interrupted* now appears only when nothing is queued and no step is in flight.
+- **Fallback where WP-Cron cannot start ticks** (cron disabled, loopback blocked): if the checkpoint has not advanced for 12 s the script steps the run from the page itself through `rl_fsbi_detection_batch`, the same checkpoint and claim, so the two drivers can never step the same run at once.
+- **Deactivation clears everything**: the `rl_fsbi_detection_cron` event, the checkpoint, the progress mirror and the stop flag.
+
+Measured on product 2228 through real WP-Cron on the local site: `start` → 12 ticks → `Setup detected`, driven by polling alone with no browser stepping — 145 → 244 → 291 → … → 1,381 payments → finalise → done. Stop mid-run: one step unwound at its page boundary (`fetched` 657), the poll reported `cancelled`, state, flag and event all cleared, and the summary's `ran_at` was unchanged. In the browser: Re-detect → live lines every 2 s with Stop visible → `Setup detected`; reload at *145 so far* → the run continued by itself to the end; Stop → back to `Setup detected` immediately.
+
 ### 1.6.7
 
 **Run detection now survives a refresh, and says it is still running.**
@@ -1343,7 +1364,7 @@ Verified with the legacy model accepted, product 2228 only: Sep 1,091.19 gross /
 - **One-time summary**: `Setup detected` with every value, the model comparison and the warnings, plus **Accept detected values** (writes the rate only into empty settings), **Edit manually** and **Re-detect** - all plain links, because the settings form must stay the only form on the page. A run that could not settle on a model is shown as a warning, `Detection could not settle the setup`, instead of the confident `Setup detected`.
 - **Every run is recorded**, including one that found no products in scope or no credentials: the reason is the warning in the stored summary, so the notice stops saying `Setup not detected yet` as if the button had done nothing.
 - **The runner is its own script** (`assets/js/admin/rl-fsbi-detection.js`), enqueued on every plugin screen including Settings, where the notice also renders. The dashboard bundle it used to live in is only loaded on the dashboard, so on Settings the button was a plain link into a half-minute request with no readout.
-- **The run is checkpointed** after every page of payments (`rl_fsbi_detection_state`) and advanced one bounded step per request, so a refresh, a closed tab or a host timeout resumes from the last page read. While a checkpoint exists the notice shows `Detection in progress` — or `Detection was interrupted` after 40 s without progress — with the live count, and the script continues the loop on load without a click. See **1.6.7** below.
+- **The run is checkpointed** after every page of payments (`rl_fsbi_detection_state`) and advanced one bounded step per request, so a refresh, a closed tab or a host timeout resumes from the last page read. The steps are driven by WP-Cron in the background, the notice follows the run live and offers a **Stop detection** button. See **1.6.7** and **1.6.8**.
 - **Unknown commission is not zero**: when no rate can be determined, `net = gross - refunds - gateway fees` and the widget carries the warning, rather than netting every month to zero.
 
 Measured on product 2228 alone: lifetime gross **$62,969.95** over **1,375** payments, currencies EUR/USD/GBP, plans 3874 and 4862, cycles 12 and 1, active installs **2,309**, `smart-variations-images` found on WordPress.org at 5.2.39. Legacy would average 7.95%, current 6.10%, and Freemius reports no rate for this product, so the model is reported as unknown with a warning instead of guessing.

@@ -122,6 +122,8 @@ class RL_FSBI {
 		$this->loader->add_action( 'wp_ajax_rl_fsbi_get_dashboard_data', $plugin_admin, 'handle_get_dashboard_data_ajax' );
 		$this->loader->add_action( 'wp_ajax_rl_fsbi_detection_progress', $plugin_admin, 'handle_detection_progress_ajax' );
 		$this->loader->add_action( 'wp_ajax_rl_fsbi_detection_batch', $plugin_admin, 'handle_detection_batch_ajax' );
+		$this->loader->add_action( 'wp_ajax_rl_fsbi_detection_start', $plugin_admin, 'handle_detection_start_ajax' );
+		$this->loader->add_action( 'wp_ajax_rl_fsbi_detection_cancel', $plugin_admin, 'handle_detection_cancel_ajax' );
 		$this->loader->add_action( 'wp_ajax_rl_fsbi_export_monthly_csv', $plugin_admin, 'handle_export_monthly_csv_ajax' );
 		$this->loader->add_action( 'wp_ajax_rl_fsbi_get_marketing_optins', $plugin_admin, 'handle_get_marketing_optins_ajax' );
 		$this->loader->add_action( 'wp_ajax_rl_fsbi_fetch_mailchimp_data', $plugin_admin, 'handle_fetch_mailchimp_data_ajax' );
@@ -137,6 +139,7 @@ class RL_FSBI {
 		$this->loader->add_action( 'wp_ajax_rl_fsbi_generate_optins_csv_batch', $plugin_admin, 'handle_generate_optins_csv_batch_ajax' );
 		$this->loader->add_action( 'wp_ajax_rl_fsbi_download_generated_csv', $plugin_admin, 'handle_download_generated_csv_ajax' );
 		$this->loader->add_action( 'rl_fsbi_scheduled_sync', $plugin_admin, 'scheduled_sync' );
+		$this->loader->add_action( RL_FSBI_Detection::CRON_HOOK, $this, 'run_detection_cron' );
 	}
 
 	/**
@@ -209,6 +212,54 @@ class RL_FSBI {
 		}
 
 		update_option( 'rl_fsbi_debug_reset_for', $this->get_version(), false );
+	}
+
+	/**
+	 * Cron: advance a background detection run by one step.
+	 *
+	 * Each tick is its own short request: it claims the checkpoint, pulls the
+	 * next few pages, writes it back and schedules the next tick. The browser
+	 * only watches, so closing the page does not stop the run — and every tick
+	 * is bounded, so a long history never sits on one PHP request.
+	 *
+	 * @return void
+	 */
+	public function run_detection_cron() {
+		$settings  = new RL_FSBI_Settings_Manager();
+		$detection = new RL_FSBI_Detection( $settings );
+		$state     = $detection->load_state();
+
+		if ( ! $state || 'complete' === $state['stage'] ) {
+			$detection->unschedule();
+			return;
+		}
+
+		if ( $detection->is_cancel_requested() ) {
+			// The stop was asked for while nothing was stepping: drop the run.
+			$detection->finish_state( $state );
+			return;
+		}
+
+		if ( $detection->is_busy( $state ) ) {
+			// A step is already running (a slow page fetch, or the browser
+			// fallback). Try again shortly instead of competing.
+			$detection->schedule_next( 3 );
+			return;
+		}
+
+		$state = $detection->claim( $state );
+		$detection->save_state( $state );
+
+		$state = $detection->step( $state );
+		$state = $detection->release( $state );
+
+		if ( 'complete' === $state['stage'] || 'cancelled' === $state['stage'] ) {
+			$detection->finish_state( $state );
+			return;
+		}
+
+		$detection->save_state( $state );
+		$detection->schedule_next( 0 );
 	}
 
 	/**
