@@ -47,6 +47,47 @@ class RL_FSBI_Detection {
 	const NEW_PRICING_DATE = '2026-10-05';
 
 	/**
+	 * Option holding the checkpoint of a run in progress.
+	 */
+	const OPTION_STATE = 'rl_fsbi_detection_state';
+
+	/**
+	 * Option mirrored from the state for progress readers.
+	 */
+	const OPTION_PROGRESS = 'rl_fsbi_detection_progress';
+
+	/**
+	 * Seconds one batched step may spend pulling payments.
+	 */
+	const STEP_BUDGET = 5.0;
+
+	/**
+	 * Payment pages fetched in one batched step.
+	 */
+	const STEP_PAGES = 3;
+
+	/**
+	 * Seconds a claimed payments step stays owned before another request may take over.
+	 */
+	const LOCK_SECONDS = 12;
+
+	/**
+	 * Seconds a claimed finalising step stays owned. It reads the rate, plans and
+	 * one WordPress.org probe per product, so it needs longer than a payments step.
+	 */
+	const FINALISE_LOCK_SECONDS = 30;
+
+	/**
+	 * Seconds without a checkpoint write after which a run counts as interrupted.
+	 */
+	const STALE_SECONDS = 40;
+
+	/**
+	 * Payment offset after which a product is abandoned.
+	 */
+	const OFFSET_CAP = 20000;
+
+	/**
 	 * Settings manager.
 	 *
 	 * @var RL_FSBI_Settings_Manager
@@ -70,78 +111,400 @@ class RL_FSBI_Detection {
 	}
 
 	/**
-	 * Run detection for the given products.
+	 * Start a detection run and checkpoint it.
+	 *
+	 * @param array $plugin_ids Freemius product ids in scope.
+	 * @param bool  $persist    Store the summary when the run completes.
+	 * @return array State to step through; already `complete` when nothing can be read.
+	 */
+	public function start( array $plugin_ids, $persist = true ) {
+		$plugin_ids = array_values( array_filter( array_map( 'intval', $plugin_ids ) ) );
+
+		$state = array(
+			'plugin_ids'   => $plugin_ids,
+			'persist'      => (bool) $persist,
+			'stage'        => 'payments',
+			'plugin_index' => 0,
+			'offset'       => 0,
+			'count'        => 100,
+			'started'      => time(),
+			'updated'      => time(),
+			'token'        => '',
+			'locked_until' => 0,
+			'progress'     => array( 'plugin_id' => 0, 'fetched' => 0 ),
+			'acc'          => array(
+				'gross_usd'  => 0.0,
+				'currencies' => array(),
+				'sales'      => array(),
+				'plans'      => array(),
+				'plugins'    => array(),
+			),
+			'summary'      => array(),
+		);
+
+		if ( empty( $plugin_ids ) ) {
+			return $this->abort_run( $state, __( 'No products in scope, nothing to detect. Select at least one product under Settings -> Plugin Scope, then run detection again.', 'rl-freemius-bi' ) );
+		}
+
+		if ( ! $this->make_api() ) {
+			return $this->abort_run( $state, __( 'Freemius credentials are missing, so the payment history cannot be read.', 'rl-freemius-bi' ) );
+		}
+
+		$this->save_state( $state );
+
+		return $state;
+	}
+
+	/**
+	 * End a run before any payment was read, keeping the reason as its warning.
+	 *
+	 * @param array  $state   State being built.
+	 * @param string $warning Why nothing could be read.
+	 * @return array Completed state.
+	 */
+	private function abort_run( array $state, $warning ) {
+		$state['summary'] = $this->base_summary();
+		$state['summary']['warnings'][] = $warning;
+		$state['stage']   = 'complete';
+		$state['updated'] = time();
+
+		return $state;
+	}
+
+	/**
+	 * Run detection for the given products in one go.
+	 *
+	 * The same steps a batched request walks, with the whole budget in one
+	 * request. Used by the plain-link fallback (no JavaScript) and by the CLI.
 	 *
 	 * @param array $plugin_ids Freemius product ids in scope.
 	 * @param bool  $persist    Store the summary.
 	 * @return array
 	 */
 	public function run( array $plugin_ids, $persist = true ) {
-		$plugin_ids = array_values( array_filter( array_map( 'intval', $plugin_ids ) ) );
-		$summary    = array(
-			'ran_at'     => current_time( 'mysql' ),
-			'plugins'    => array(),
-			'model'      => '',
-			'model_label' => '',
-			'marginal_rate' => 0.0,
-			'lifetime_average' => 0.0,
-			'observed_rate' => 0.0,
-			'confidence' => 0.0,
-			'comparison' => array(),
-			'currencies' => array(),
-			'plans'      => array(),
-			'cycles'     => array(),
-			'active_installs' => 0,
-			'wporg'      => array(),
-			'lifetime_gross_usd' => 0.0,
-			'warnings'   => array(),
-		);
+		$state = $this->start( $plugin_ids, $persist );
 
-		if ( empty( $plugin_ids ) ) {
-			$summary['warnings'][] = __( 'No products in scope, nothing to detect. Select at least one product under Settings -> Plugin Scope, then run detection again.', 'rl-freemius-bi' );
+		$guard = 0;
+		while ( 'complete' !== $state['stage'] && $guard < 5000 ) {
+			$state = $this->step( $state, 60.0, 100 );
+			$guard++;
+		}
 
-			return $this->finish( $summary, $persist );
+		return $this->finish_state( $state );
+	}
+
+	/**
+	 * Advance a run by one bounded step and checkpoint it.
+	 *
+	 * A step pulls at most a few pages of payments (or builds the summary), so a
+	 * request never sits on the whole history. The checkpoint is written after
+	 * every page: a refresh, a closed tab or a host timeout then costs at most
+	 * the page in flight, and the next request continues from the saved offset
+	 * instead of pulling the history again.
+	 *
+	 * @param array $state  Run state.
+	 * @param float $budget Seconds this step may spend pulling payments.
+	 * @param int   $pages  Maximum payment pages this step may pull.
+	 * @return array Updated state; `stage` is `complete` when the summary is ready.
+	 */
+	public function step( array $state, $budget = self::STEP_BUDGET, $pages = self::STEP_PAGES ) {
+		if ( 'complete' === (string) ( $state['stage'] ?? '' ) ) {
+			return $state;
 		}
 
 		$api = $this->make_api();
-		if ( ! $api ) {
-			$summary['warnings'][] = __( 'Freemius credentials are missing, so the payment history cannot be read.', 'rl-freemius-bi' );
 
-			return $this->finish( $summary, $persist );
+		if ( ! $api ) {
+			return $this->abort_run( $state, __( 'Freemius credentials are missing, so the payment history cannot be read.', 'rl-freemius-bi' ) );
 		}
 
-		$lifetime_gross_usd = 0.0;
-		$payment_currencies = array();
-		$sales              = array();
-		$payment_plans      = array();
+		if ( 'finalise' === $state['stage'] ) {
+			$state['summary'] = $this->assemble_summary( $state, $api );
+			$state['stage']   = 'complete';
+			$state['updated'] = time();
 
-		foreach ( $plugin_ids as $plugin_id ) {
-			$payments = $this->fetch_all_payments( $api, $plugin_id );
-			$gross    = $this->gross_in_usd( $payments, $payment_currencies, $sales );
-			$lifetime_gross_usd += $gross;
+			return $state;
+		}
 
-			foreach ( $payments as $payment ) {
+		$plugin_ids = (array) $state['plugin_ids'];
+		$deadline   = microtime( true ) + max( 1.0, (float) $budget );
+		$remaining  = max( 1, (int) $pages );
+
+		while ( $remaining > 0 ) {
+			$index = (int) $state['plugin_index'];
+
+			if ( $index >= count( $plugin_ids ) ) {
+				break;
+			}
+
+			$plugin_id = (int) $plugin_ids[ $index ];
+			$page      = $api->retrieve_payments( $plugin_id, array( 'count' => (int) $state['count'], 'offset' => (int) $state['offset'] ) );
+			$rows      = array_values( array_filter( (array) $page, 'is_array' ) );
+
+			if ( empty( $rows ) ) {
+				// Nothing left for this product: record it even when it sold nothing,
+				// then move to the next one.
+				if ( ! isset( $state['acc']['plugins'][ $plugin_id ] ) ) {
+					$state['acc']['plugins'][ $plugin_id ] = array( 'payments' => 0, 'gross_usd' => 0.0 );
+				}
+
+				$state['plugin_index'] = $index + 1;
+				$state['offset']       = 0;
+				$remaining--;
+				continue;
+			}
+
+			$page_gross = $this->gross_in_usd( $rows, $state['acc']['currencies'], $state['acc']['sales'] );
+			$state['acc']['gross_usd'] += $page_gross;
+
+			if ( ! isset( $state['acc']['plugins'][ $plugin_id ] ) ) {
+				$state['acc']['plugins'][ $plugin_id ] = array( 'payments' => 0, 'gross_usd' => 0.0 );
+			}
+			$state['acc']['plugins'][ $plugin_id ]['payments']  += count( $rows );
+			$state['acc']['plugins'][ $plugin_id ]['gross_usd'] += $page_gross;
+
+			foreach ( $rows as $payment ) {
 				$plan_id = (int) ( $payment['plan_id'] ?? 0 );
 				if ( $plan_id > 0 ) {
-					$payment_plans[] = $plan_id;
+					$state['acc']['plans'][] = $plan_id;
 				}
 			}
 
-			$summary['plugins'][ $plugin_id ] = array(
-				'payments'    => count( $payments ),
-				'gross_usd'   => round( $gross, 2 ),
+			$state['offset']   += (int) $state['count'];
+			$state['updated']  = time();
+			$state['progress'] = array(
+				'plugin_id' => $plugin_id,
+				'fetched'   => (int) $state['acc']['plugins'][ $plugin_id ]['payments'],
+			);
+
+			$this->save_state( $state );
+
+			$remaining--;
+
+			if ( (int) $state['offset'] > self::OFFSET_CAP ) {
+				$this->log( 'payment pull capped', array( 'plugin_id' => $plugin_id, 'offset' => (int) $state['offset'] ) );
+				$state['plugin_index'] = $index + 1;
+				$state['offset']       = 0;
+				continue;
+			}
+
+			if ( microtime( true ) >= $deadline ) {
+				break;
+			}
+		}
+
+		if ( (int) $state['plugin_index'] >= count( $plugin_ids ) ) {
+			$state['stage'] = 'finalise';
+		}
+
+		$state['updated'] = time();
+		$this->save_state( $state );
+
+		return $state;
+	}
+
+	/**
+	 * Store the completed summary and drop the checkpoint.
+	 *
+	 * @param array $state Completed state.
+	 * @return array Summary.
+	 */
+	public function finish_state( array $state ) {
+		$summary = is_array( $state['summary'] ?? null ) ? $state['summary'] : array();
+
+		if ( ! empty( $summary ) && ! empty( $state['persist'] ) ) {
+			$this->settings->update_option( self::OPTION_SUMMARY, $summary );
+			$this->settings->update_option( self::OPTION_ACCEPTED, '' );
+		}
+
+		$this->clear_state();
+
+		return $summary;
+	}
+
+	/**
+	 * Persist the checkpoint and mirror the progress line.
+	 *
+	 * @param array $state Run state.
+	 * @return void
+	 */
+	public function save_state( array $state ) {
+		update_option( self::OPTION_STATE, $state, false );
+		update_option( self::OPTION_PROGRESS, array(
+			'stage'     => (string) $state['stage'],
+			'plugin_id' => (int) ( $state['progress']['plugin_id'] ?? 0 ),
+			'fetched'   => (int) ( $state['progress']['fetched'] ?? 0 ),
+			'started'   => (int) $state['started'],
+			'at'        => (int) $state['updated'],
+		), false );
+	}
+
+	/**
+	 * Load the checkpoint of a run in progress.
+	 *
+	 * @return array|null Null when there is no unfinished run.
+	 */
+	public function load_state() {
+		$state = get_option( self::OPTION_STATE, array() );
+
+		if ( ! is_array( $state ) || empty( $state['plugin_ids'] ) || empty( $state['stage'] ) || empty( $state['acc'] ) ) {
+			return null;
+		}
+
+		return $state;
+	}
+
+	/**
+	 * Drop the checkpoint.
+	 *
+	 * @return void
+	 */
+	public function clear_state() {
+		delete_option( self::OPTION_STATE );
+		delete_option( self::OPTION_PROGRESS );
+	}
+
+	/**
+	 * Whether another request is currently stepping this run.
+	 *
+	 * @param array $state Run state.
+	 * @return bool
+	 */
+	public function is_busy( array $state ) {
+		return (int) ( $state['locked_until'] ?? 0 ) > time();
+	}
+
+	/**
+	 * Take ownership of the run for one step.
+	 *
+	 * A step that dies (refresh, closed tab, host timeout) leaves the claim to
+	 * expire; the next request then continues from the last checkpoint.
+	 *
+	 * @param array $state Run state.
+	 * @return array State carrying this request's token.
+	 */
+	public function claim( array $state ) {
+		$window = 'finalise' === $state['stage'] ? self::FINALISE_LOCK_SECONDS : self::LOCK_SECONDS;
+
+		$state['token']        = wp_generate_password( 12, false, false );
+		$state['locked_until'] = time() + $window;
+
+		return $state;
+	}
+
+	/**
+	 * Hand the run back so the next step can be requested immediately.
+	 *
+	 * @param array $state Run state.
+	 * @return array
+	 */
+	public function release( array $state ) {
+		$state['token']        = '';
+		$state['locked_until'] = 0;
+
+		return $state;
+	}
+
+	/**
+	 * What the notice and the runner report about a run.
+	 *
+	 * @param array $state Run state.
+	 * @return array{stage:string,plugin_id:int,fetched:int,started:int,updated:int,stale:bool,busy:bool,done:bool}
+	 */
+	public function describe( array $state ) {
+		$updated = (int) ( $state['updated'] ?? 0 );
+
+		return array(
+			'stage'     => (string) $state['stage'],
+			'plugin_id' => (int) ( $state['progress']['plugin_id'] ?? 0 ),
+			'fetched'   => (int) ( $state['progress']['fetched'] ?? 0 ),
+			'started'   => (int) ( $state['started'] ?? 0 ),
+			'updated'   => $updated,
+			'stale'     => ( time() - $updated ) > self::STALE_SECONDS,
+			'busy'      => $this->is_busy( $state ),
+			'done'      => 'complete' === (string) $state['stage'],
+		);
+	}
+
+	/**
+	 * One line describing where a run is, for the notice.
+	 *
+	 * @param array $progress As returned by describe().
+	 * @return string
+	 */
+	public function describe_progress( array $progress ) {
+		if ( 'finalise' === (string) ( $progress['stage'] ?? '' ) ) {
+			return __( 'Reading the account rate, plans and WordPress.org data…', 'rl-freemius-bi' );
+		}
+
+		if ( 0 === (int) ( $progress['plugin_id'] ?? 0 ) ) {
+			return __( 'Reading your payment history…', 'rl-freemius-bi' );
+		}
+
+		return sprintf(
+			/* translators: 1: Freemius product id, 2: payments read so far */
+			__( 'Reading payments for product %1$s — %2$s so far', 'rl-freemius-bi' ),
+			(int) $progress['plugin_id'],
+			number_format_i18n( (int) ( $progress['fetched'] ?? 0 ) )
+		);
+	}
+
+	/**
+	 * Summary skeleton with every key the notice reads.
+	 *
+	 * @return array
+	 */
+	private function base_summary() {
+		return array(
+			'ran_at'             => current_time( 'mysql' ),
+			'plugins'            => array(),
+			'model'              => '',
+			'model_label'        => '',
+			'marginal_rate'      => 0.0,
+			'lifetime_average'   => 0.0,
+			'observed_rate'      => 0.0,
+			'confidence'         => 0.0,
+			'comparison'         => array(),
+			'currencies'         => array(),
+			'plans'              => array(),
+			'cycles'             => array(),
+			'active_installs'    => 0,
+			'wporg'              => array(),
+			'lifetime_gross_usd' => 0.0,
+			'warnings'           => array(),
+		);
+	}
+
+	/**
+	 * Build the summary from everything the steps accumulated.
+	 *
+	 * @param array       $state Run state after the payments stage.
+	 * @param RL_FSBI_API $api   API client.
+	 * @return array
+	 */
+	private function assemble_summary( array $state, $api ) {
+		$plugin_ids = (array) $state['plugin_ids'];
+		$acc        = (array) $state['acc'];
+		$summary    = $this->base_summary();
+
+		foreach ( (array) $acc['plugins'] as $plugin_id => $entry ) {
+			$summary['plugins'][ (int) $plugin_id ] = array(
+				'payments'  => (int) ( $entry['payments'] ?? 0 ),
+				'gross_usd' => round( (float) ( $entry['gross_usd'] ?? 0 ), 2 ),
 			);
 		}
+
+		$lifetime_gross_usd = (float) $acc['gross_usd'];
 
 		// Where each tier boundary falls in time, so a month can be costed by
 		// each payment's position in the lifetime cumulative rather than by an
 		// average applied to everything.
-		$tier_index = $this->build_tier_index( $sales );
+		$tier_index = $this->build_tier_index( (array) $acc['sales'] );
 		$summary['first_payment_date'] = $tier_index['first_date'];
 		$summary['tier_dates']         = $tier_index['tier_dates'];
 
 		$summary['lifetime_gross_usd'] = round( $lifetime_gross_usd, 2 );
-		$summary['currencies']         = array_values( array_unique( $payment_currencies ) );
+		$summary['currencies']         = array_values( array_unique( (array) $acc['currencies'] ) );
 
 		$observed = $this->observed_rate( $plugin_ids, $api );
 		$summary['observed_rate'] = $observed;
@@ -164,37 +527,15 @@ class RL_FSBI_Detection {
 			$summary['warnings'][] = __( 'Freemius reports no commission rate for this account, so the model is a guess until a rate is set. Net revenue uses gross minus refunds and gateway fees in the meantime.', 'rl-freemius-bi' );
 		}
 
-		$this->detect_plans_and_cycles( $plugin_ids, $summary, $api, $payment_plans );
+		$this->detect_plans_and_cycles( $plugin_ids, $summary, $api, (array) $acc['plans'] );
 		$this->detect_installs_and_wporg( $plugin_ids, $summary );
 
 		$this->log( 'detection finished', array(
-			'model'   => $summary['model'],
-			'gross'   => $summary['lifetime_gross_usd'],
-			'average' => $summary['lifetime_average'],
+			'model'    => $summary['model'],
+			'gross'    => $summary['lifetime_gross_usd'],
+			'average'  => $summary['lifetime_average'],
 			'observed' => $observed,
 		) );
-
-		return $this->finish( $summary, $persist );
-	}
-
-	/**
-	 * Store the summary and hand it back.
-	 *
-	 * Every run stores a summary, including one that could not read anything.
-	 * An early return used to leave the previous state untouched, so the notice
-	 * kept saying "Setup not detected yet" after a run that found no products
-	 * in scope or no credentials: indistinguishable from the button doing
-	 * nothing. The warning in the stored summary is what says why.
-	 *
-	 * @param array $summary Detection summary.
-	 * @param bool  $persist Store the summary.
-	 * @return array
-	 */
-	private function finish( array $summary, $persist ) {
-		if ( $persist ) {
-			$this->settings->update_option( self::OPTION_SUMMARY, $summary );
-			$this->settings->update_option( self::OPTION_ACCEPTED, '' );
-		}
 
 		return $summary;
 	}
@@ -426,55 +767,6 @@ class RL_FSBI_Detection {
 	}
 
 	/**
-	 * Pull every payment of a product, all pages.
-	 *
-	 * @param RL_FSBI_API $api       API client.
-	 * @param int         $plugin_id Product id.
-	 * @return array
-	 */
-	private function fetch_all_payments( $api, $plugin_id ) {
-		$all    = array();
-		$offset = 0;
-		$count  = 100;
-
-		while ( true ) {
-			$page = $api->retrieve_payments( (int) $plugin_id, array( 'count' => $count, 'offset' => $offset ) );
-
-			if ( empty( $page ) ) {
-				break;
-			}
-
-			foreach ( $page as $payment ) {
-				if ( is_array( $payment ) ) {
-					$all[] = $payment;
-				}
-			}
-
-			// A full history pull takes a while and the browser used to sit on a
-			// blank page with no sign of life. The count is published so the notice
-			// can say what is happening.
-			update_option( 'rl_fsbi_detection_progress', array(
-				'stage'     => 'payments',
-				'plugin_id' => (int) $plugin_id,
-				'fetched'   => count( $all ),
-				'started'   => (int) get_option( 'rl_fsbi_detection_started', time() ),
-				'at'        => time(),
-			), false );
-
-			$offset += $count;
-
-			if ( $offset > 20000 ) {
-				$this->log( 'payment pull capped', array( 'plugin_id' => $plugin_id, 'offset' => $offset ) );
-				break;
-			}
-		}
-
-		$this->log( 'payment pull', array( 'plugin_id' => $plugin_id, 'payments' => count( $all ) ) );
-
-		return $all;
-	}
-
-	/**
 	 * Lifetime gross of sales in USD, each payment at its own date.
 	 *
 	 * Only sale rows count: refunds, chargebacks and disputes are not revenue.
@@ -677,7 +969,7 @@ class RL_FSBI_Detection {
 			'https://api.wordpress.org/plugins/info/1.2/'
 		);
 
-		$response = wp_remote_get( $url, array( 'timeout' => 15, 'headers' => array( 'Accept' => 'application/json' ) ) );
+		$response = wp_remote_get( $url, array( 'timeout' => 8, 'headers' => array( 'Accept' => 'application/json' ) ) );
 
 		if ( is_wp_error( $response ) ) {
 			$this->log( 'wporg probe failed', array( 'slug' => $slug, 'error' => $response->get_error_message() ) );

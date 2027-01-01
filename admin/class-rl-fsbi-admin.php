@@ -336,9 +336,15 @@ class RL_FSBI_Admin
 			true
 		);
 
+		// The checkpoint travels to the page so a reload in the middle of a run
+		// continues it instead of offering a fresh start.
+		$detection = new RL_FSBI_Detection($this->settings);
+		$state = $detection->load_state();
+
 		wp_localize_script($this->plugin_name . '-detection', 'rlFsbiDetection', array(
 			'ajaxUrl' => admin_url('admin-ajax.php'),
 			'nonce'   => wp_create_nonce('rl_fsbi_nonce'),
+			'state'   => ($state && 'complete' !== $state['stage']) ? $detection->describe($state) : null,
 		));
 	}
 
@@ -4157,6 +4163,15 @@ class RL_FSBI_Admin
 		$redetect_url = wp_nonce_url(add_query_arg('action', 'rl_fsbi_detection_redetect', admin_url('admin-post.php')), 'rl_fsbi_detection_redetect');
 		$edit_url = admin_url('admin.php?page=rl-freemius-bi-settings&tab=plugin_scope');
 
+		// A run in progress wins over both the empty and the summary notice: the
+		// page was reloaded mid-run, and the run picks up from its checkpoint.
+		$detection = new RL_FSBI_Detection($this->settings);
+		$state = $detection->load_state();
+		if ($state && 'complete' !== $state['stage']) {
+			$this->render_detection_progress_notice($detection, $state, $redetect_url);
+			return;
+		}
+
 		if (! is_array($summary) || empty($summary)) {
 			// Detection only ever ran on a first full sync, so an account that had
 			// already synced before this version never produced a summary and never
@@ -4247,6 +4262,43 @@ class RL_FSBI_Admin
 	}
 
 	/**
+	 * Notice for a detection run that is still in progress (or was interrupted).
+	 *
+	 * Printed when the page loads while a run has a checkpoint: the run resumes
+	 * from the last page read, so the notice says it is running rather than
+	 * asking to start it again.
+	 *
+	 * @param RL_FSBI_Detection $detection    Detection service.
+	 * @param array             $state        Checkpoint of the run.
+	 * @param string            $redetect_url Plain-link fallback for a browser without JavaScript.
+	 * @return void
+	 */
+	private function render_detection_progress_notice(RL_FSBI_Detection $detection, array $state, $redetect_url)
+	{
+		$progress = $detection->describe($state);
+		$stale = ! empty($progress['stale']);
+
+		$class = $stale ? 'notice notice-warning' : 'notice notice-info';
+		$title = $stale
+			? __('Detection was interrupted', 'rl-freemius-bi')
+			: __('Detection in progress', 'rl-freemius-bi');
+		$description = $stale
+			? __('The run stopped before it finished. Resuming continues from the last page it read — nothing is pulled twice.', 'rl-freemius-bi')
+			: __('The run continues from where it stopped: reloading this page or closing the tab does not start it over.', 'rl-freemius-bi');
+
+		echo '<div class="' . esc_attr($class) . ' rl-fsbi-detection-notice"><p><strong>' . esc_html($title) . '</strong> ';
+		echo '<span class="description">' . esc_html($description) . '</span></p>';
+
+		echo '<p><a href="' . esc_url($redetect_url) . '" class="button button-primary rl-fsbi-detection-run" data-detection-run="1" data-detection-resume="1"'
+			. ($stale ? '' : ' aria-disabled="true"') . '>'
+			. esc_html($stale ? __('Resume detection', 'rl-freemius-bi') : __('Detecting…', 'rl-freemius-bi')) . '</a></p>';
+		echo '<p class="rl-fsbi-detection-status" data-detection-status' . ($stale ? ' hidden' : '') . '>'
+			. '<span class="spinner is-active" style="float:none;margin:0 8px 0 0"></span>'
+			. '<span data-detection-text>' . esc_html($stale ? '' : $detection->describe_progress($progress)) . '</span></p>';
+		echo '</div>';
+	}
+
+	/**
 	 * Apply the detected values the administrator accepted.
 	 *
 	 * Only empty settings are written: a value typed by hand is never replaced.
@@ -4305,19 +4357,103 @@ class RL_FSBI_Admin
 			wp_send_json_error(esc_html__('Unauthorized', 'rl-freemius-bi'));
 		}
 
-		$progress = get_option('rl_fsbi_detection_progress', array());
-		$started = (int) get_option('rl_fsbi_detection_started', 0);
+		$detection = new RL_FSBI_Detection($this->settings);
+		$state = $detection->load_state();
+
+		if (! $state) {
+			wp_send_json_success(array('stage' => '', 'plugin_id' => 0, 'fetched' => 0, 'elapsed' => 0, 'running' => false));
+		}
+
+		$progress = $detection->describe($state);
+		$progress['elapsed'] = max(0, time() - (int) $progress['started']);
+		$progress['running'] = true;
+
+		wp_send_json_success($progress);
+	}
+
+	/**
+	 * Advance a detection run by one bounded step.
+	 *
+	 * The run is checkpointed after every page of payments, so a refresh or a
+	 * closed tab resumes from the last page read instead of pulling the whole
+	 * history again, and a page load while a step is still in flight reports it
+	 * as running rather than offering to start it over.
+	 *
+	 * @return void
+	 */
+	public function handle_detection_batch_ajax()
+	{
+		check_ajax_referer('rl_fsbi_nonce', 'nonce');
+
+		if (! current_user_can('manage_options')) {
+			wp_send_json_error(esc_html__('Unauthorized', 'rl-freemius-bi'));
+		}
+
+		$detection = new RL_FSBI_Detection($this->settings);
+		$plugin_ids = $this->get_selected_plugin_ids();
+		$state = $detection->load_state();
+
+		// A checkpoint only fits the scope it was built for: changing the tracked
+		// products mid-run would mix two different account shapes.
+		if ($state && array_values(array_map('intval', (array) $state['plugin_ids'])) !== $plugin_ids) {
+			$detection->clear_state();
+			$state = null;
+		}
+
+		if ($state && $detection->is_busy($state)) {
+			wp_send_json_success(array(
+				'done'     => false,
+				'busy'     => true,
+				'progress' => $detection->describe($state),
+			));
+		}
+
+		if (! $state || 'complete' === $state['stage']) {
+			$state = $detection->start($plugin_ids, true);
+		}
+
+		if ('complete' === $state['stage']) {
+			// Nothing to read (no scope, no credentials): the reason is the warning.
+			$detection->finish_state($state);
+
+			wp_send_json_success(array(
+				'done'     => true,
+				'busy'     => false,
+				'progress' => $detection->describe($state),
+			));
+		}
+
+		$state = $detection->claim($state);
+		$detection->save_state($state);
+
+		$state = $detection->step($state);
+		$state = $detection->release($state);
+
+		if ('complete' === $state['stage']) {
+			$detection->finish_state($state);
+
+			wp_send_json_success(array(
+				'done'     => true,
+				'busy'     => false,
+				'progress' => $detection->describe($state),
+			));
+		}
+
+		$detection->save_state($state);
 
 		wp_send_json_success(array(
-			'stage' => is_array($progress) ? (string) ($progress['stage'] ?? '') : '',
-			'plugin_id' => is_array($progress) ? (int) ($progress['plugin_id'] ?? 0) : 0,
-			'fetched' => is_array($progress) ? (int) ($progress['fetched'] ?? 0) : 0,
-			'elapsed' => $started > 0 ? max(0, time() - $started) : 0,
+			'done'     => false,
+			'busy'     => false,
+			'progress' => $detection->describe($state),
 		));
 	}
 
 	/**
 	 * Run detection again on demand.
+	 *
+	 * Plain-link fallback for a browser without JavaScript: it walks the same
+	 * steps in a single request. The notice's JavaScript uses the batched
+	 * endpoint instead, which is what makes the run survive a refresh.
 	 *
 	 * @return void
 	 */
@@ -4329,13 +4465,8 @@ class RL_FSBI_Admin
 
 		check_admin_referer('rl_fsbi_detection_redetect');
 
-		update_option('rl_fsbi_detection_started', time(), false);
-		update_option('rl_fsbi_detection_progress', array('stage' => 'starting', 'fetched' => 0, 'started' => time(), 'at' => time()), false);
-
 		$detection = new RL_FSBI_Detection($this->settings);
 		$detection->run($this->get_selected_plugin_ids());
-
-		update_option('rl_fsbi_detection_progress', array('stage' => 'complete', 'at' => time()), false);
 
 		wp_safe_redirect(add_query_arg('rl_fsbi_detected', 'redetected', wp_get_referer() ?: admin_url('admin.php?page=rl-freemius-bi')));
 		exit;

@@ -1,6 +1,6 @@
 # RL Freemius Business Intelligence
 
-**Version:** 1.6.6  
+**Version:** 1.6.7  
 **Author:** Rosendo Labs  
 **License:** GPL-2.0+  
 **Text Domain:** rl-freemius-bi
@@ -1049,6 +1049,20 @@ Four figures were still being computed twice. All four now come from `summarise_
 
 **Upgrade routine.** A version bump now persists the commission model and rate that detection found: an account called legacy gets its marginal rate (7%) and a fixed fee of 0 without anyone clicking Accept, so the site stops reading "revenue share not set". The bump also changes the payload cache key, so month rows are rebuilt on the first load after the update rather than waiting for the next sync.
 
+### 1.6.7
+
+**Run detection now survives a refresh, and says it is still running.**
+
+`Run detection` used to be one request that pulled the whole payment history. Refreshing or closing the tab killed it, and the reloaded page showed *Setup not detected yet* with the button as if nothing had happened — so the natural next move was to start it all over again.
+
+- **Checkpoint per page.** Each request advances the run by one bounded step (at most three pages of 100 payments, or five seconds) and writes `rl_fsbi_detection_state` after every page. A step that dies costs at most the page in flight; the next request continues from the saved offset. Measured on product 2228: 1,381 payments in 11 steps, and the final summary is byte-identical to the previous one-shot implementation — gross 63,614.83, model, comparison, plans/cycles, w.org probes.
+- **The notice reports the run.** While a checkpoint exists the page renders `Detection in progress` — or `Detection was interrupted` once nothing has moved for 40 s — with the live line (*Reading payments for product 2228 — 145 so far*). `rlFsbiDetection.state` carries the checkpoint to the script, which continues the loop on load with no click; the button reads **Resume detection** once the run is stale.
+- **One step at a time.** A step claims the run for 12 s (30 s while finalising); a second request inside that window gets `busy` and waits instead of competing with it. A claim left by a dead request expires, and the next request takes over from the last page.
+- **A scope change discards the checkpoint**, so a run can never mix two different product selections.
+- New batched endpoint `wp_ajax_rl_fsbi_detection_batch`; `wp_ajax_rl_fsbi_detection_progress` now answers from the same checkpoint, and the plain `admin-post` link still walks the same steps in one request for a browser without JavaScript.
+
+Verified in the browser from Settings: start, reload at *145 so far* → the page returns as `Detection in progress` with the count, the script resumes by itself once the aborted claim expires (145 → 428 → … → finalise) and the run lands back on `Setup detected` with the checkpoint cleared. Over HTTP the same flow answered `busy:true` while the claim was held, then continued 145 → 291 → … → `done:true`.
+
 ### 1.6.6
 
 **Five 404s on every settings page.** The settings framework enqueues SweetAlert2 (JS + CSS), Popper and Tippy (JS + CSS) from `includes/library/rloptionsFramework/assets/vendor/`. That folder is ignored inside the library (a bare `vendor/` rule matches `assets/vendor/` at any depth) and is skipped by deployment tooling that filters directories called `vendor`, so it is simply absent on an install built from the repository. WordPress answered each request with its HTML 404 page, which the browser rejected as `text/html` for a stylesheet or script. SweetAlert2 therefore never loaded: every save fell back to a native `alert()`, the save toast never appeared, and tooltips were dead.
@@ -1329,6 +1343,7 @@ Verified with the legacy model accepted, product 2228 only: Sep 1,091.19 gross /
 - **One-time summary**: `Setup detected` with every value, the model comparison and the warnings, plus **Accept detected values** (writes the rate only into empty settings), **Edit manually** and **Re-detect** - all plain links, because the settings form must stay the only form on the page. A run that could not settle on a model is shown as a warning, `Detection could not settle the setup`, instead of the confident `Setup detected`.
 - **Every run is recorded**, including one that found no products in scope or no credentials: the reason is the warning in the stored summary, so the notice stops saying `Setup not detected yet` as if the button had done nothing.
 - **The runner is its own script** (`assets/js/admin/rl-fsbi-detection.js`), enqueued on every plugin screen including Settings, where the notice also renders. The dashboard bundle it used to live in is only loaded on the dashboard, so on Settings the button was a plain link into a half-minute request with no readout.
+- **The run is checkpointed** after every page of payments (`rl_fsbi_detection_state`) and advanced one bounded step per request, so a refresh, a closed tab or a host timeout resumes from the last page read. While a checkpoint exists the notice shows `Detection in progress` — or `Detection was interrupted` after 40 s without progress — with the live count, and the script continues the loop on load without a click. See **1.6.7** below.
 - **Unknown commission is not zero**: when no rate can be determined, `net = gross - refunds - gateway fees` and the widget carries the warning, rather than netting every month to zero.
 
 Measured on product 2228 alone: lifetime gross **$62,969.95** over **1,375** payments, currencies EUR/USD/GBP, plans 3874 and 4862, cycles 12 and 1, active installs **2,309**, `smart-variations-images` found on WordPress.org at 5.2.39. Legacy would average 7.95%, current 6.10%, and Freemius reports no rate for this product, so the model is reported as unknown with a warning instead of guessing.
