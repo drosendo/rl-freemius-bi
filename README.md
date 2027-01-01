@@ -1,6 +1,6 @@
 # RL Freemius Business Intelligence
 
-**Version:** 1.6.4  
+**Version:** 1.6.5  
 **Author:** Rosendo Labs  
 **License:** GPL-2.0+  
 **Text Domain:** rl-freemius-bi
@@ -1001,9 +1001,9 @@ bumping `Version:` means no site will ever see it.
 - **Counts now reconcile with the active total.** "Failed payments" read the raw status, so it reported **337** against a KPI of **190** — it restricted to a different population than the KPI (which also requires a known billing cycle and excludes expired rows). Both it and the plan distribution now use the exact row set the KPI counts: **1** of 190 and **104 + 86 = 190**, against **0** of 45 and **29 + 16 = 45** on the demo product. The label became "Active subs with a failed payment" and the tooltip says it counts subscriptions, not attempts.
 - **`rl-fsbi-wporg-chart` is gone.** The Freemius sales-volume canvas is `rl-fsbi-sales-volume-chart` and reads the payload's `daily_sales_volume` key; `wporg_growth` stays as a payload alias for older consumers.
 
-### Unreleased - RL Options Framework 2.6.0
+### Unreleased - RL Options Framework 2.7.0
 
-`includes/library/rloptionsFramework/` is now **upstream 2.6.0, verbatim** from [drosendo/rl-options-framework](https://github.com/drosendo/rl-options-framework). Nothing in it is edited by this plugin, and nothing should be: the plugin adapts to what the library offers.
+`includes/library/rloptionsFramework/` is now **upstream 2.7.0, verbatim** from [drosendo/rl-options-framework](https://github.com/drosendo/rl-options-framework). Nothing in it is edited by this plugin, and nothing should be: the plugin adapts to what the library offers.
 
 Adaptations on our side:
 
@@ -1012,10 +1012,11 @@ Adaptations on our side:
 - The two field interfaces are loaded by the library (`fields/load.php`), so requiring them again here redeclared them and fatalled. Those requires are gone.
 - **The library's entry point is required at plugin load, not from the settings manager.** 2.6.0 arbitrates between bundled copies on `plugins_loaded` (priority −1000) and the newest copy wins; a copy that registers after that moment loses to whatever the site already decided. Requiring `main.php` in the plugin file enters the race without instantiating anything early, and the settings manager's require stays as an idempotent fallback.
 - **`checkbox_list` declares itself as a multi-value type** through `rl_options_framework_array_field_types`. From 2.6.0 the field processor treats any type it does not ship as scalar and rejects an array payload, so every save was refused with **"Tracked Plugins has an invalid value."** — the settings screen could not save at all until the type was declared through that filter.
+- **The field registry is built before our field class is required.** `field_registry()` now runs right after the framework is constructed, so the library has loaded `RL_Field_Interface` / `RL_Field_Processing_Interface` by the time `class-rl-fsbi-field-checkbox-list.php` declares it implements them. Without that the first `require_once` on a fresh install (no other RL plugin to boot the framework first) fataled with "Interface RL_Field_Interface not found" — see 1.6.5.
 
-What 2.5.1 brought: a blank optional `number`/`slider` no longer aborts the whole save; a field that renders its own `<form>` can no longer orphan the Save button; vendor handles are prefixed per instance; a second bundled copy is reported through `rl_options_framework_duplicate_copy` instead of being reused silently. 2.6.0 adds the copy loader behind all of that.
+What 2.5.1 brought: a blank optional `number`/`slider` no longer aborts the whole save; a field that renders its own `<form>` can no longer orphan the Save button; vendor handles are prefixed per instance; a second bundled copy is reported through `rl_options_framework_duplicate_copy` instead of being reused silently. 2.6.0 adds the copy loader behind all of that. **2.7.0** adds opt-in vertical tabs, a sticky sidebar and sidebar/sticky submit bars plus tab groups — all off by default, so no host change is required; this plugin keeps the horizontal tabs and bottom Save bar.
 
-Verified: `RL_OPTIONS_FRAMEWORK_VERSION` = 2.6.0 resolved from this plugin's own directory, settings page renders 60 `rl_options[...]` fields in a single form with no nested forms, a checkbox change survives Save **and a reload** (unchecking plugin 9001 persisted, then restored), dashboard loads with five KPIs and six tabs, no fatals.
+Verified: `RL_OPTIONS_FRAMEWORK_VERSION` = 2.7.0 resolved from this plugin's own directory, settings page renders 60 `rl_options[...]` fields in a single form with no nested forms and 5 tracked-plugin checkboxes, Save returns 71 options, a checkbox change survives Save **and a reload**, dashboard loads with five KPIs and six tabs, no fatals — with RL Support Tickets deactivated (fresh-install shape) and with it active.
 
 ### Unreleased - one vertical rhythm for every card
 
@@ -1045,6 +1046,14 @@ Four figures were still being computed twice. All four now come from `summarise_
 - **Churn trend.** The base for each month no longer uses `expires_at` as a lower bound. That field is rewritten on every sync to the current period end, which emptied the base for every earlier month and drew 0.00% churn beside five to eleven cancellations.
 
 **Upgrade routine.** A version bump now persists the commission model and rate that detection found: an account called legacy gets its marginal rate (7%) and a fixed fee of 0 without anyone clicking Accept, so the site stops reading "revenue share not set". The bump also changes the payload cache key, so month rows are rebuilt on the first load after the update rather than waiting for the next sync.
+
+### 1.6.5
+
+**Activation fatal on a fresh install.** `RL_FSBI_Settings_Manager::init_framework()` required this plugin's own `checkbox_list` field class before the library had loaded its field interfaces — the class implements `RL_Field_Interface` at declaration time, and that interface is only required when the framework first builds its field registry (inside `init()`). On a site where this plugin is the first to touch the framework the `require_once` therefore ran first and the site died with **`Uncaught Error: Interface "RL_Field_Interface" not found`**. It only survived where another RL plugin bundled the same framework and booted it earlier at `init` priority 10 (RL Support Tickets), which is why it never showed on the test site.
+
+- The framework is constructed first and `$framework->field_registry()` is called before our field class is required — the documented way to register renderers before `init()`, and it makes the interface files load first.
+- Confirmed by booting with RL Support Tickets deactivated (the fresh-install shape): fatal reproduced before the change, clean boot after.
+- Bundled framework updated to **2.7.0** in the same change (see below).
 
 ### 1.6.4
 

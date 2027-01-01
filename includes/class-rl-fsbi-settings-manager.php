@@ -42,11 +42,8 @@ class RL_FSBI_Settings_Manager {
 		}
 
 		// Registered at plugin load so it can compete in the 2.6.0 copy race; this
-		// is idempotent. The framework loads its own field interfaces itself.
+		// is idempotent.
 		require_once RL_FSBI_PLUGIN_DIR . 'includes/library/rloptionsFramework/main.php';
-		// The framework ships its own Password field from 2.5.1; this plugin used to
-		// add one because it did not, and the two class names collided.
-		require_once RL_FSBI_PLUGIN_DIR . 'includes/fields/class-rl-fsbi-field-checkbox-list.php';
 
 		$this->framework = new RL_Options_Framework(
 			array(
@@ -63,6 +60,19 @@ class RL_FSBI_Settings_Manager {
 				'debug_level'   => 'error',
 			)
 		);
+
+		// The library loads its field interfaces (RL_Field_Interface,
+		// RL_Field_Processing_Interface) only when its field registry is first
+		// built - previously that happened inside init(), which is too late for
+		// the class below: it implements those interfaces at declaration time, so
+		// requiring it first fatalled with "Interface RL_Field_Interface not
+		// found" on any site where this plugin was the first to touch the
+		// framework. Touching the registry here is the documented way to register
+		// renderers before init(); the class can then be required safely.
+		$this->framework->field_registry();
+		// The framework ships its own Password field from 2.5.1; this plugin used to
+		// add one because it did not, and the two class names collided.
+		require_once RL_FSBI_PLUGIN_DIR . 'includes/fields/class-rl-fsbi-field-checkbox-list.php';
 
 		// Hook into framework boot to ensure custom field renderer is registered into field registry
 		add_action(
