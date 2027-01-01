@@ -1,6 +1,6 @@
 # RL Freemius Business Intelligence
 
-**Version:** 1.6.5  
+**Version:** 1.6.6  
 **Author:** Rosendo Labs  
 **License:** GPL-2.0+  
 **Text Domain:** rl-freemius-bi
@@ -786,16 +786,18 @@ FSBI.getFilters()            // Get current filter values
 
 Assets are served from `assets/lib/`. When deploying with a file-sync tool, check its ignore list: a bare `vendor` pattern matches at **any depth** and will silently skip `assets/lib/` if it is ever renamed back, and it also skips `includes/library/rloptionsFramework/assets/vendor/`. In a WordPress tree a plugin's `vendor/` directory is shipped code, not local build noise.
 
+That is why the settings framework's own vendor handles are reclaimed on the plugin screens and served from `assets/lib/`: the library enqueues `SweetAlert2`, `Popper` and `Tippy` from `includes/library/rloptionsFramework/assets/vendor/`, a directory that is ignored inside the library and absent on any install built from the repository, so those five requests answered with WordPress' HTML 404. `assets/lib/sweetalert2/` now holds the copy this plugin commits and verifies.
+
 Verify after an upload:
 
 ```bash
-for f in chartjs/chart.min.js datatables/jquery.dataTables.min.js datatables/jquery.dataTables.min.css tippy/tippy.umd.min.js tippy/tippy.css popper/popper.min.js; do
-  printf "%-38s " "$f"
+for f in chartjs/chart.min.js datatables/jquery.dataTables.min.js datatables/jquery.dataTables.min.css tippy/tippy.umd.min.js tippy/tippy.css popper/popper.min.js sweetalert2/sweetalert2.all.min.js sweetalert2/sweetalert2.min.css; do
+  printf "%-42s " "$f"
   curl -sI "https://example.com/wp-content/plugins/rl-freemius-bi/assets/lib/$f" | head -1
 done
 ```
 
-All six should answer `200`. If the plugin screens show the "This upload is incomplete" banner, the sync skipped `assets/lib/` and named which files are missing.
+All eight should answer `200`. If the plugin screens show the "This upload is incomplete" banner, the sync skipped `assets/lib/` and named which files are missing.
 
 ## Read-Only Summary Endpoint
 
@@ -1046,6 +1048,26 @@ Four figures were still being computed twice. All four now come from `summarise_
 - **Churn trend.** The base for each month no longer uses `expires_at` as a lower bound. That field is rewritten on every sync to the current period end, which emptied the base for every earlier month and drew 0.00% churn beside five to eleven cancellations.
 
 **Upgrade routine.** A version bump now persists the commission model and rate that detection found: an account called legacy gets its marginal rate (7%) and a fixed fee of 0 without anyone clicking Accept, so the site stops reading "revenue share not set". The bump also changes the payload cache key, so month rows are rebuilt on the first load after the update rather than waiting for the next sync.
+
+### 1.6.6
+
+**Five 404s on every settings page.** The settings framework enqueues SweetAlert2 (JS + CSS), Popper and Tippy (JS + CSS) from `includes/library/rloptionsFramework/assets/vendor/`. That folder is ignored inside the library (a bare `vendor/` rule matches `assets/vendor/` at any depth) and is skipped by deployment tooling that filters directories called `vendor`, so it is simply absent on an install built from the repository. WordPress answered each request with its HTML 404 page, which the browser rejected as `text/html` for a stylesheet or script. SweetAlert2 therefore never loaded: every save fell back to a native `alert()`, the save toast never appeared, and tooltips were dead.
+
+- `assets/lib/sweetalert2/` now carries the plugin's own SweetAlert2 copy, next to the Tippy and Popper files that already lived there.
+- On the plugin screens the framework's prefixed handles (`{prefix}-sweetalert2`, `-tippy`, `-popper`) are reclaimed and pointed at `assets/lib/`, the same handles, so the framework script keeps its dependency chain and nothing is loaded twice. Verified on the Settings page: all five assets answer `200` with `text/css` / `application/x-javascript`, and the page emits no URL under `assets/vendor/` at all, with the framework folder hidden to imitate production.
+- The library itself is untouched — it is upstream 2.7.0, verbatim.
+
+**Every settings save took a remote round trip, then reloaded the page.** The whole form is posted on every save, so `rl_fsbi_mailchimp_api_key` / `rl_fsbi_kit_api_key` were "present" each time and `handle_settings_saved()` forced a live Mailchimp list+tag lookup or Kit tag fetch and custom-field check before replying. `rl-fsbi-settings.js` then reloaded the page 1.4 seconds after every successful save — a leftover of the old SweetAlert confirm button, with a timer as its fallback. Together: change one checkbox, wait, and the page comes back at the top of the tab.
+
+- The provider refresh now runs only when the stored key (or Kit key+secret) differs from the hash of the one last refreshed (`rl_fsbi_mailchimp_key_hash`, `rl_fsbi_kit_key_hash`). Measured: first save 0.47s, second save 0.00s.
+- The page reloads only when a save changed the Freemius credentials or the tracked-plugin scope — the only values that change what the server renders (discovered plugins, scope tabs, per-plugin submenus). Every other save just shows the toast.
+
+**Run detection did nothing visible on a fresh install.**
+
+- The button was bound by `rl-fsbi-admin.js`, which `enqueue_scripts()` only loads on the dashboard — the notice also renders on Settings, where the button was a plain link into a 30-second request. The runner now lives in `assets/js/admin/rl-fsbi-detection.js`, enqueued on every plugin screen, with the live payment-count readout and the "Detection did not finish" message.
+- `RL_FSBI_Detection::run()` returned before storing anything when the scope was empty or the credentials were missing, so after the reload the notice still read `Setup not detected yet`: identical to a button that does nothing. Every run now stores its summary, warnings included, and a run that settles on no model is shown as `notice-warning` with **Accept** withheld.
+- On a fresh install the `balances` and `subscriptions` tables are empty until the first sync, so detection reported no rate and no plans/cycles. It now falls back to `GET .../balance.json` for the rate and to the payments/subscriptions payloads for plans and cycles. Simulated with both tables emptied in a rolled-back transaction: plans `[3874, 4862]`, cycles `["12"]` (previously both empty).
+- The status paragraph was nested inside the button paragraph; a `<p>` inside a `<p>` closed the first one and pushed the status line out of the notice.
 
 ### 1.6.5
 
@@ -1302,8 +1324,11 @@ Verified with the legacy model accepted, product 2228 only: Sep 1,091.19 gross /
 - **Lifetime gross in USD**: only rows with `type = payment` and a positive gross, each converted at its own date through the same converter the dashboards use, so detection and reporting cannot disagree about what a dollar is.
 - **Models compared**: legacy progressive (27% to $1,000, 17% to $5,000, 7% after, computed as a lifetime average), current (3.8% + 2.3% + fixed fee) and flat. Legacy wins outright when it lands within one percentage point of the rate in `balances.commission_rate`; otherwise the closest of current and flat wins, and the confidence is `100 - difference/observed*100`.
 - **Rate inference is scoped to the products being detected**: `balances` rows are filtered by `app_id IN (scope)`, so a demo or local product can never set the rate for a real one.
-- **Also detected**: currencies seen, plans and billing cycles from the synced subscriptions, active installs from the catalog, and a WordPress.org probe of each product's Freemius slug. A slug is prefilled only when the field is empty, so a manual value always wins.
-- **One-time summary**: `Setup detected` with every value, the model comparison and the warnings, plus **Accept detected values** (writes the rate only into empty settings), **Edit manually** and **Re-detect** - all plain links, because the settings form must stay the only form on the page.
+- **Also detected**: currencies seen, plans and billing cycles from the synced subscriptions (falling back to the subscription and payment data returned by the API when nothing has been synced yet), active installs from the catalog, and a WordPress.org probe of each product's Freemius slug. A slug is prefilled only when the field is empty, so a manual value always wins.
+- **Rate reported by Freemius**: read from `balances.commission_rate` for the products in scope, and read straight from `GET /v1/apps/{app_id}/developers/{developer_id}/balance.json` when the table is still empty. A fresh install therefore no longer reports "no rate reported" while the account does report one.
+- **One-time summary**: `Setup detected` with every value, the model comparison and the warnings, plus **Accept detected values** (writes the rate only into empty settings), **Edit manually** and **Re-detect** - all plain links, because the settings form must stay the only form on the page. A run that could not settle on a model is shown as a warning, `Detection could not settle the setup`, instead of the confident `Setup detected`.
+- **Every run is recorded**, including one that found no products in scope or no credentials: the reason is the warning in the stored summary, so the notice stops saying `Setup not detected yet` as if the button had done nothing.
+- **The runner is its own script** (`assets/js/admin/rl-fsbi-detection.js`), enqueued on every plugin screen including Settings, where the notice also renders. The dashboard bundle it used to live in is only loaded on the dashboard, so on Settings the button was a plain link into a half-minute request with no readout.
 - **Unknown commission is not zero**: when no rate can be determined, `net = gross - refunds - gateway fees` and the widget carries the warning, rather than netting every month to zero.
 
 Measured on product 2228 alone: lifetime gross **$62,969.95** over **1,375** payments, currencies EUR/USD/GBP, plans 3874 and 4862, cycles 12 and 1, active installs **2,309**, `smart-variations-images` found on WordPress.org at 5.2.39. Legacy would average 7.95%, current 6.10%, and Freemius reports no rate for this product, so the model is reported as unknown with a warning instead of guessing.

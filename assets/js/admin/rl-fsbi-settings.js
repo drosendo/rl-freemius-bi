@@ -2,7 +2,7 @@
  * @file RL Freemius BI Settings UI Enhancements.
  *
  * Manages dynamic field descriptions, Tippy.js tooltips, checkbox group mass-selection,
- * and automated page reloading upon AJAX settings persistence.
+ * and reloading the page after a save that changes the connection or plugin scope.
  *
  * @package RL_Freemius_BI
  * @author  David Rosendo
@@ -186,8 +186,48 @@
 		});
 
 		/**
-		 * Listens for successful AJAX settings saves and schedules an automated page reload
-		 * so newly discovered plugins, refreshed license counts, and updated tabs appear immediately.
+		 * Fields whose saved value changes what the server renders: discovered
+		 * plugins, the scope tabs and the per-plugin submenus.
+		 *
+		 * @type {string[]}
+		 */
+		const reloadFields = ['rl_fsbi_developer_id', 'rl_fsbi_public_key', 'rl_fsbi_secret_key', 'rl_fsbi_selected_plugins'];
+
+		/**
+		 * Snapshot of the fields above, taken when the page loads.
+		 *
+		 * @type {string}
+		 */
+		function reloadFieldsSnapshot() {
+			const parts = [];
+			$(document).find('input, select, textarea').each(function() {
+				const name = this.name || '';
+				if (!reloadFields.some(function(field) { return name.indexOf(field) !== -1; })) {
+					return;
+				}
+				if (this.type === 'checkbox' || this.type === 'radio') {
+					parts.push(name + (this.checked ? '=1' : '=0'));
+					return;
+				}
+				if (this.type === 'hidden' && name.indexOf('rl_fsbi_selected_plugins') !== -1) {
+					parts.push(name + '=' + this.value);
+					return;
+				}
+				if (this.type !== 'hidden') {
+					parts.push(name + '=' + this.value);
+				}
+			});
+			return parts.join('&');
+		}
+
+		const initialReloadFields = reloadFieldsSnapshot();
+
+		/**
+		 * Reloads only when a save changed the connection or the plugin scope.
+		 *
+		 * The saved toast already confirms every other save; reloading the page
+		 * 1.4 seconds after each one threw the administrator off the tab they
+		 * were editing and made a plain checkbox look like it had undone itself.
 		 *
 		 * @listens jQuery:ajaxSuccess
 		 * @param {JQuery.TriggeredEvent} event - AJAX event.
@@ -198,18 +238,10 @@
 			if (settings && settings.data && typeof settings.data === 'string' && settings.data.indexOf('action=rl_fsbi_save_settings') !== -1) {
 				try {
 					const res = typeof xhr.responseJSON !== 'undefined' ? xhr.responseJSON : JSON.parse(xhr.responseText);
-					if (res && res.success) {
-						// Listen to SweetAlert confirm button click
-						$(document).one('click', '.swal2-confirm', function() {
-							setTimeout(function() {
-								window.location.reload();
-							}, 150);
-						});
-
-						// Fallback reload timer if user does not click or SweetAlert is bypassed
+					if (res && res.success && reloadFieldsSnapshot() !== initialReloadFields) {
 						setTimeout(function() {
 							window.location.reload();
-						}, 1400);
+						}, 600);
 					}
 				} catch (e) {
 					// Silent catch

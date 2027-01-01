@@ -1264,9 +1264,15 @@ class RL_FSBI_Settings_Manager {
 			return;
 		}
 
+		// The whole form is posted on every save, so a key field being present says
+		// nothing about the key having changed. Refreshing a provider on every save
+		// put a live remote round trip between the Save button and its answer, which
+		// is what made each setting feel like it reverted after a delay. Only a key
+		// that differs from the one last seen is refreshed.
 		if ( isset( $saved['rl_fsbi_mailchimp_api_key'] ) ) {
-			$mc_key = trim( (string) $saved['rl_fsbi_mailchimp_api_key'] );
-			if ( ! empty( $mc_key ) ) {
+			$mc_key  = trim( (string) $saved['rl_fsbi_mailchimp_api_key'] );
+			$mc_hash = '' !== $mc_key ? md5( $mc_key ) : '';
+			if ( '' !== $mc_hash && $this->get_option( 'rl_fsbi_mailchimp_key_hash', '' ) !== $mc_hash ) {
 				delete_transient( 'rl_fsbi_mc_lists_' . md5( $mc_key ) );
 				$mc = new RL_FSBI_Mailchimp( $mc_key );
 				if ( $mc->is_configured() ) {
@@ -1280,19 +1286,22 @@ class RL_FSBI_Settings_Manager {
 						$mc->get_tags( $current_list_id, true );
 					}
 				}
+				$this->persist_settings_updates( array( 'rl_fsbi_mailchimp_key_hash' => $mc_hash ) );
 			}
 		}
 
 		if ( isset( $saved['rl_fsbi_kit_api_key'] ) ) {
 			$kit_key    = trim( (string) $saved['rl_fsbi_kit_api_key'] );
 			$kit_secret = trim( (string) ( $saved['rl_fsbi_kit_api_secret'] ?? '' ) );
-			if ( ! empty( $kit_key ) ) {
+			$kit_hash   = '' !== $kit_key ? md5( $kit_key . '|' . $kit_secret ) : '';
+			if ( '' !== $kit_hash && $this->get_option( 'rl_fsbi_kit_key_hash', '' ) !== $kit_hash ) {
 				delete_transient( 'rl_fsbi_kit_tags_' . md5( $kit_key ) );
 				$kit = new RL_FSBI_Kit( $kit_key, $kit_secret );
 				if ( $kit->is_configured() ) {
 					$kit->get_tags( true );
 					$kit->ensure_custom_field( 'Website' );
 				}
+				$this->persist_settings_updates( array( 'rl_fsbi_kit_key_hash' => $kit_hash ) );
 			}
 		}
 
@@ -2510,6 +2519,18 @@ class RL_FSBI_Settings_Manager {
 		$settings = $this->get_all_settings();
 		$settings[ $option_key ] = $value;
 		return (bool) update_option( 'rl_fsbi_settings', $settings );
+	}
+
+	/**
+	 * Handle prefix the framework uses for its shared vendor assets.
+	 *
+	 * Lets a host check whether the framework already enqueued SweetAlert2,
+	 * Tippy or Popper on the current screen instead of shipping a second copy.
+	 *
+	 * @return string Empty when the framework is unavailable.
+	 */
+	public function framework_handle_prefix(): string {
+		return $this->framework ? $this->framework->asset_handle_prefix() : '';
 	}
 
 	/**

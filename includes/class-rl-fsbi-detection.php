@@ -98,26 +98,34 @@ class RL_FSBI_Detection {
 		);
 
 		if ( empty( $plugin_ids ) ) {
-			$summary['warnings'][] = __( 'No products in scope, nothing to detect.', 'rl-freemius-bi' );
+			$summary['warnings'][] = __( 'No products in scope, nothing to detect. Select at least one product under Settings -> Plugin Scope, then run detection again.', 'rl-freemius-bi' );
 
-			return $summary;
+			return $this->finish( $summary, $persist );
 		}
 
 		$api = $this->make_api();
 		if ( ! $api ) {
 			$summary['warnings'][] = __( 'Freemius credentials are missing, so the payment history cannot be read.', 'rl-freemius-bi' );
 
-			return $summary;
+			return $this->finish( $summary, $persist );
 		}
 
 		$lifetime_gross_usd = 0.0;
 		$payment_currencies = array();
 		$sales              = array();
+		$payment_plans      = array();
 
 		foreach ( $plugin_ids as $plugin_id ) {
 			$payments = $this->fetch_all_payments( $api, $plugin_id );
 			$gross    = $this->gross_in_usd( $payments, $payment_currencies, $sales );
 			$lifetime_gross_usd += $gross;
+
+			foreach ( $payments as $payment ) {
+				$plan_id = (int) ( $payment['plan_id'] ?? 0 );
+				if ( $plan_id > 0 ) {
+					$payment_plans[] = $plan_id;
+				}
+			}
 
 			$summary['plugins'][ $plugin_id ] = array(
 				'payments'    => count( $payments ),
@@ -135,7 +143,7 @@ class RL_FSBI_Detection {
 		$summary['lifetime_gross_usd'] = round( $lifetime_gross_usd, 2 );
 		$summary['currencies']         = array_values( array_unique( $payment_currencies ) );
 
-		$observed = $this->observed_rate( $plugin_ids );
+		$observed = $this->observed_rate( $plugin_ids, $api );
 		$summary['observed_rate'] = $observed;
 
 		$models = $this->evaluate_models( $lifetime_gross_usd, $observed );
@@ -156,13 +164,8 @@ class RL_FSBI_Detection {
 			$summary['warnings'][] = __( 'Freemius reports no commission rate for this account, so the model is a guess until a rate is set. Net revenue uses gross minus refunds and gateway fees in the meantime.', 'rl-freemius-bi' );
 		}
 
-		$this->detect_plans_and_cycles( $plugin_ids, $summary );
+		$this->detect_plans_and_cycles( $plugin_ids, $summary, $api, $payment_plans );
 		$this->detect_installs_and_wporg( $plugin_ids, $summary );
-
-		if ( $persist ) {
-			$this->settings->update_option( self::OPTION_SUMMARY, $summary );
-			$this->settings->update_option( self::OPTION_ACCEPTED, '' );
-		}
 
 		$this->log( 'detection finished', array(
 			'model'   => $summary['model'],
@@ -170,6 +173,28 @@ class RL_FSBI_Detection {
 			'average' => $summary['lifetime_average'],
 			'observed' => $observed,
 		) );
+
+		return $this->finish( $summary, $persist );
+	}
+
+	/**
+	 * Store the summary and hand it back.
+	 *
+	 * Every run stores a summary, including one that could not read anything.
+	 * An early return used to leave the previous state untouched, so the notice
+	 * kept saying "Setup not detected yet" after a run that found no products
+	 * in scope or no credentials: indistinguishable from the button doing
+	 * nothing. The warning in the stored summary is what says why.
+	 *
+	 * @param array $summary Detection summary.
+	 * @param bool  $persist Store the summary.
+	 * @return array
+	 */
+	private function finish( array $summary, $persist ) {
+		if ( $persist ) {
+			$this->settings->update_option( self::OPTION_SUMMARY, $summary );
+			$this->settings->update_option( self::OPTION_ACCEPTED, '' );
+		}
 
 		return $summary;
 	}
@@ -359,9 +384,11 @@ class RL_FSBI_Detection {
 	/**
 	 * Rate Freemius reports for the account, as a percentage.
 	 *
+	 * @param array           $plugin_ids Products in scope.
+	 * @param RL_FSBI_API|null $api       API client, used when nothing is synced yet.
 	 * @return float
 	 */
-	private function observed_rate( array $plugin_ids ) {
+	private function observed_rate( array $plugin_ids, $api = null ) {
 		global $wpdb;
 
 		$table = $wpdb->prefix . 'rl_fsbi_balances';
@@ -371,11 +398,31 @@ class RL_FSBI_Detection {
 		// never decide the rate for a real one.
 		$rates = $wpdb->get_col( "SELECT commission_rate FROM {$table} WHERE commission_rate > 0 AND app_id IN ({$ids})" );
 
-		if ( empty( $rates ) ) {
+		if ( ! empty( $rates ) ) {
+			return round( array_sum( array_map( 'floatval', $rates ) ) / count( $rates ), 2 );
+		}
+
+		// On a fresh install the balances table is still empty because no sync
+		// has run. The rate the table is filled from is the one Freemius reports
+		// for each product, so read it from there rather than concluding that no
+		// rate exists and guessing the model from the account's age.
+		if ( ! $api ) {
 			return 0.0;
 		}
 
-		return round( array_sum( array_map( 'floatval', $rates ) ) / count( $rates ), 2 );
+		$api_rates = array();
+		foreach ( $plugin_ids as $plugin_id ) {
+			$balance = $api->retrieve_balance( (int) $plugin_id );
+			if ( is_array( $balance ) && ! empty( $balance['commission_rate'] ) ) {
+				$api_rates[] = (float) $balance['commission_rate'];
+			}
+		}
+
+		if ( empty( $api_rates ) ) {
+			return 0.0;
+		}
+
+		return round( array_sum( $api_rates ) / count( $api_rates ), 2 );
 	}
 
 	/**
@@ -532,11 +579,13 @@ class RL_FSBI_Detection {
 	/**
 	 * Plans and billing cycles seen in the synced subscriptions.
 	 *
-	 * @param array $plugin_ids Products in scope.
-	 * @param array $summary    Summary, by reference.
+	 * @param array            $plugin_ids    Products in scope.
+	 * @param array            $summary       Summary, by reference.
+	 * @param RL_FSBI_API|null $api           API client, used when nothing is synced yet.
+	 * @param array            $payment_plans Plan ids seen in the pulled payments.
 	 * @return void
 	 */
-	private function detect_plans_and_cycles( array $plugin_ids, array &$summary ) {
+	private function detect_plans_and_cycles( array $plugin_ids, array &$summary, $api = null, array $payment_plans = array() ) {
 		global $wpdb;
 
 		$table = $wpdb->prefix . 'rl_fsbi_subscriptions';
@@ -545,10 +594,37 @@ class RL_FSBI_Detection {
 		$plans = $wpdb->get_col( "SELECT DISTINCT plan_id FROM {$table} WHERE plugin_id IN ({$ids}) AND plan_id > 0" );
 		$cycles = $wpdb->get_col( "SELECT DISTINCT billing_cycle FROM {$table} WHERE plugin_id IN ({$ids}) AND billing_cycle IS NOT NULL AND billing_cycle <> ''" );
 
-		$summary['plans']  = array_values( array_map( 'intval', $plans ) );
-		$summary['cycles'] = array_values( array_map( 'strval', $cycles ) );
+		// A fresh install has not synced yet, so both tables are empty while the
+		// account has been selling for years. Reporting no plans and no cycles
+		// reads as a broken detection, so fall back to what Freemius answers.
+		if ( empty( $plans ) && ! empty( $payment_plans ) ) {
+			$plans = $payment_plans;
+		}
 
-		$this->log( 'plans and cycles', $summary['plans'] + $summary['cycles'] );
+		if ( ( empty( $plans ) || empty( $cycles ) ) && $api ) {
+			foreach ( $plugin_ids as $plugin_id ) {
+				$rows = $api->retrieve_subscriptions( (int) $plugin_id, array( 'count' => 50, 'offset' => 0 ) );
+
+				foreach ( (array) $rows as $row ) {
+					if ( ! is_array( $row ) ) {
+						continue;
+					}
+
+					if ( ! empty( $row['plan_id'] ) ) {
+						$plans[] = (int) $row['plan_id'];
+					}
+
+					if ( ! empty( $row['billing_cycle'] ) ) {
+						$cycles[] = (string) $row['billing_cycle'];
+					}
+				}
+			}
+		}
+
+		$summary['plans']  = array_values( array_unique( array_map( 'intval', $plans ) ) );
+		$summary['cycles'] = array_values( array_unique( array_map( 'strval', $cycles ) ) );
+
+		$this->log( 'plans and cycles', array( 'plans' => $summary['plans'], 'cycles' => $summary['cycles'] ) );
 	}
 
 	/**

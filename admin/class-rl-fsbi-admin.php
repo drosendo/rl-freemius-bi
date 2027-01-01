@@ -126,6 +126,14 @@ class RL_FSBI_Admin
 			return;
 		}
 
+		// On the Settings screen the framework has enqueued its own prefixed
+		// SweetAlert2, Popper and Tippy handles from its vendor directory. Those
+		// are reclaimed and served from assets/lib instead; the generic handles
+		// below are only for the dashboard, where the framework loads nothing.
+		if ($this->serve_framework_vendor_assets_from_lib()) {
+			return;
+		}
+
 		// The settings framework registers its stylesheet under the name it also
 		// uses for the script, so that handle is dropped and the stylesheet is
 		// served once, from here.
@@ -153,6 +161,73 @@ class RL_FSBI_Admin
 			wp_register_script('tippy-js', $tippy['url'], $popper_registered ? array('popper-js') : array(), $tippy['version'], true);
 			wp_enqueue_script('tippy-js');
 		}
+	}
+
+	/**
+	 * Serve the framework's vendor handles from assets/lib/.
+	 *
+	 * The framework enqueues SweetAlert2, Popper and Tippy from
+	 * includes/library/rloptionsFramework/assets/vendor/. That folder is ignored
+	 * inside the library ("vendor/" matches at any depth) and deployment tools
+	 * skip directories of that name, so on a fresh install those five requests
+	 * came back as WordPress' HTML 404: SweetAlert2 never loaded, every save fell
+	 * back to a native alert, and tooltips were dead. The handles are reclaimed
+	 * under the same names, which keeps the framework script's dependencies
+	 * intact, and pointed at the assets/lib/ copy this plugin commits and uploads.
+	 *
+	 * @return bool True when framework vendor handles were on the page.
+	 */
+	private function serve_framework_vendor_assets_from_lib()
+	{
+		$prefix = $this->settings ? $this->settings->framework_handle_prefix() : '';
+		if ('' === $prefix) {
+			return false;
+		}
+
+		$assets = array(
+			array('handle' => $prefix . '-sweetalert2', 'type' => 'style', 'file' => 'sweetalert2/sweetalert2.min.css', 'version' => '11.0.0'),
+			array('handle' => $prefix . '-sweetalert2', 'type' => 'script', 'file' => 'sweetalert2/sweetalert2.all.min.js', 'version' => '11.0.0'),
+			array('handle' => $prefix . '-tippy', 'type' => 'style', 'file' => 'tippy/tippy.css', 'version' => '6.3.7'),
+			array('handle' => $prefix . '-popper', 'type' => 'script', 'file' => 'popper/popper.min.js', 'version' => '2.11.8'),
+			array('handle' => $prefix . '-tippy', 'type' => 'script', 'file' => 'tippy/tippy.umd.min.js', 'version' => '6.3.7'),
+		);
+
+		$served = false;
+
+		foreach ($assets as $asset) {
+			$is_script  = 'script' === $asset['type'];
+			$registered = $is_script
+				? wp_script_is($asset['handle'], 'registered')
+				: wp_style_is($asset['handle'], 'registered');
+
+			if (! $registered) {
+				continue;
+			}
+
+			$located = $this->locate_vendor_asset($asset['file']);
+			if ('' === $located['url']) {
+				continue;
+			}
+
+			if ($is_script) {
+				$deps = array();
+				if ($prefix . '-tippy' === $asset['handle'] && wp_script_is($prefix . '-popper', 'registered')) {
+					$deps[] = $prefix . '-popper';
+				}
+
+				wp_deregister_script($asset['handle']);
+				wp_register_script($asset['handle'], $located['url'], $deps, $asset['version'], true);
+				wp_enqueue_script($asset['handle']);
+			} else {
+				wp_deregister_style($asset['handle']);
+				wp_register_style($asset['handle'], $located['url'], array(), $asset['version']);
+				wp_enqueue_style($asset['handle']);
+			}
+
+			$served = true;
+		}
+
+		return $served;
 	}
 
 	/**
@@ -243,6 +318,31 @@ class RL_FSBI_Admin
 	}
 
 	/**
+	 * Enqueue the setup detection runner.
+	 *
+	 * Kept apart from the dashboard bundle because the detection notice renders
+	 * on every plugin screen, and the dashboard bundle only loads on the
+	 * dashboard itself.
+	 *
+	 * @return void
+	 */
+	private function enqueue_detection_script()
+	{
+		wp_enqueue_script(
+			$this->plugin_name . '-detection',
+			RL_FSBI_PLUGIN_URL . 'assets/js/admin/rl-fsbi-detection.js',
+			array(),
+			$this->asset_version('assets/js/admin/rl-fsbi-detection.js'),
+			true
+		);
+
+		wp_localize_script($this->plugin_name . '-detection', 'rlFsbiDetection', array(
+			'ajaxUrl' => admin_url('admin-ajax.php'),
+			'nonce'   => wp_create_nonce('rl_fsbi_nonce'),
+		));
+	}
+
+	/**
 	 * Register the JavaScript for the admin area.
 	 */
 	public function enqueue_scripts()
@@ -251,6 +351,9 @@ class RL_FSBI_Admin
 
 		if ('rl-freemius-bi-settings' === $page) {
 			wp_register_script('rl-freemius-bi-settings-rl-logger', false);
+
+			// The setup notice, and its Run detection button, also render here.
+			$this->enqueue_detection_script();
 
 			$settings_js_path = RL_FSBI_PLUGIN_DIR . 'assets/js/admin/rl-fsbi-settings.js';
 			$settings_js_ver  = $this->asset_version('assets/js/admin/rl-fsbi-settings.js');
@@ -279,6 +382,8 @@ class RL_FSBI_Admin
 		if (! $this->is_plugin_page()) {
 			return;
 		}
+
+		$this->enqueue_detection_script();
 
 		// Bundled, not pulled from a CDN. These were enqueued from jsDelivr in the
 		// <head>, render-blocking, so a CDN that stalled or was unreachable left
@@ -4006,7 +4111,7 @@ class RL_FSBI_Admin
 		}
 
 		$missing = array();
-		foreach (array('tippy/tippy.umd.min.js', 'tippy/tippy.css', 'popper/popper.min.js') as $relative) {
+		foreach (array('tippy/tippy.umd.min.js', 'tippy/tippy.css', 'popper/popper.min.js', 'sweetalert2/sweetalert2.all.min.js', 'sweetalert2/sweetalert2.min.css') as $relative) {
 			if (! file_exists(RL_FSBI_PLUGIN_DIR . 'assets/lib/' . $relative)) {
 				$missing[] = $relative;
 			}
@@ -4021,7 +4126,7 @@ class RL_FSBI_Admin
 			esc_html__('This upload is incomplete.', 'rl-freemius-bi'),
 			esc_html__('Missing from assets/lib/:', 'rl-freemius-bi'),
 			esc_html(implode(', ', $missing)),
-			esc_html__('The settings framework copy is being used instead so tooltips keep working. Re-upload the plugin folder, including assets/lib/.', 'rl-freemius-bi')
+			esc_html__('The copy shipped inside the settings framework is being used instead where one exists. Re-upload the plugin folder, including assets/lib/.', 'rl-freemius-bi')
 		);
 	}
 
@@ -4087,8 +4192,13 @@ class RL_FSBI_Admin
 				: sprintf('%s — %s', $probe['slug'] ?: '—', $probe['reason'] ?? __('not found', 'rl-freemius-bi'));
 		}
 
-		$class = '' !== $accepted ? 'notice notice-success' : 'notice notice-info';
-		echo '<div class="' . esc_attr($class) . ' rl-fsbi-detection-notice"><p><strong>' . esc_html__('Setup detected', 'rl-freemius-bi') . '</strong>';
+		// A run that could not settle on a model (no rate reported, nothing in
+		// scope, credentials rejected) is a warning, not a result: the notice
+		// used to look identical to a confident detection.
+		$inconclusive = '' === (string) ($summary['model'] ?? '') || 'unknown' === $summary['model'];
+		$class = $inconclusive ? 'notice notice-warning' : 'notice notice-info';
+		echo '<div class="' . esc_attr($class) . ' rl-fsbi-detection-notice"><p><strong>'
+			. esc_html($inconclusive ? __('Detection could not settle the setup', 'rl-freemius-bi') : __('Setup detected', 'rl-freemius-bi')) . '</strong>';
 		echo ' <span class="description">' . esc_html(sprintf(/* translators: %s: date */ __('Read on %s from your Freemius account and the WordPress.org API.', 'rl-freemius-bi'), (string) ($summary['ran_at'] ?? ''))) . '</span></p>';
 
 		echo '<table class="widefat striped" style="max-width:760px;margin:0 0 8px"><tbody>';
@@ -4122,15 +4232,18 @@ class RL_FSBI_Admin
 		}
 
 		echo '<p>';
-		if ('' === $accepted) {
+		if ('' === $accepted && ! $inconclusive) {
 			echo '<a class="button button-primary" href="' . esc_url($accept_url) . '">' . esc_html__('Accept detected values', 'rl-freemius-bi') . '</a> ';
-		} else {
+		} elseif ('' !== $accepted) {
 			echo '<span class="dashicons dashicons-yes-alt" aria-hidden="true" style="color:#22c89b"></span> ' . esc_html__('Detected values accepted. Manual values always win.', 'rl-freemius-bi') . ' ';
 		}
-		echo '<a class="button" href="' . esc_url($edit_url) . '">' . esc_html__('Edit manually', 'rl-freemius-bi') . '</a> ';
+		echo '<a class="' . ($inconclusive ? 'button button-primary' : 'button') . '" href="' . esc_url($edit_url) . '">' . esc_html__('Edit manually', 'rl-freemius-bi') . '</a> ';
 		echo '<a class="button rl-fsbi-detection-run" href="' . esc_url($redetect_url) . '" data-detection-run="1">' . esc_html__('Re-detect', 'rl-freemius-bi') . '</a>';
+		echo '</p>';
+		// Scoped to the notice, not nested in the button paragraph: a <p> inside a
+		// <p> closes the first one, which left the status line outside the notice.
 		echo '<p class="rl-fsbi-detection-status" data-detection-status hidden><span class="spinner is-active" style="float:none;margin:0 8px 0 0"></span><span data-detection-text></span></p>';
-		echo '</p></div>';
+		echo '</div>';
 	}
 
 	/**
